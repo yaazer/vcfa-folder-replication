@@ -1,27 +1,34 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-prefs="__PREFS__">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>vCenter Folder Replication</title>
+<title>VCFA Folder Bridge</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="stylesheet" href="/style.css">
+<script src="/theme.js"></script>
 </head>
 <body>
-<header class="top">
-  <div class="brand"><span class="logo" aria-hidden="true">&#128193;</span>
-    <div><h1>vCenter Folder Replication</h1><p class="sub">Copy your VM folder structure from one vCenter to another &mdash; safely.</p></div></div>
-  <div class="top-right"><span id="demoPill" class="pill demo" hidden>DEMO MODE &middot; nothing real is touched</span><span id="ver" class="muted"></span></div>
-</header>
-<nav id="stepper" class="stepper" aria-label="Steps"></nav>
-<div id="toasts" class="toasts" role="status" aria-live="polite"></div>
-<div class="layout">
-  <main id="main" tabindex="-1"></main>
-  <aside id="coach" class="coach" hidden></aside>
+<div id="fx-aurora" aria-hidden="true"></div>
+<div id="fx-grid" aria-hidden="true"></div>
+<div class="app" id="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <img class="logo" src="/favicon.svg" alt="" aria-hidden="true">
+      <span class="brand-text"><b>Folder Bridge</b><small>Companion to VCFA Import</small></span>
+    </div>
+    <nav id="nav" aria-label="Steps"></nav>
+    <div class="side-foot" id="side-foot"></div>
+    <button class="appearance-btn" type="button" data-th-action="open" aria-haspopup="dialog">&#127912; Appearance</button>
+  </aside>
+  <div class="main">
+    <header class="topbar" id="topbar"></header>
+    <main class="view" id="view" tabindex="-1"></main>
+  </div>
+  <aside class="coach" id="coach" hidden></aside>
 </div>
-<footer class="foot">
-  <strong>Safety promise:</strong> this tool only ever <em>creates</em> empty folders (and, if you press Undo, removes folders it created that are still empty).
-  It never renames, moves or deletes anything else, and never touches VMs. Credentials stay in memory on this computer.
-</footer>
+<div id="fx-root"></div>
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
 <script src="/app.js"></script>
 </body>
 </html>

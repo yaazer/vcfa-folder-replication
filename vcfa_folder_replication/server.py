@@ -7,7 +7,9 @@ Security model (it handles vCenter credentials, so it is deliberately strict):
   * passwords live in memory only, are never logged and never written to disk
 """
 
+import html
 import json
+import os
 import secrets
 import sys
 import threading
@@ -19,11 +21,58 @@ from urllib.parse import parse_qs, urlparse
 from . import __version__, executor
 from .backends import BackendError, DemoBackend
 from .model import InventoryError, summarize, to_csv, validate_inventory
-from .planner import build_plan
+from .planner import SelectionError, build_plan
 
 WEB = Path(__file__).parent / "web"
-STATIC = {"/app.js": "application/javascript", "/style.css": "text/css"}
+STATIC = {"/app.js": "application/javascript", "/theme.js": "application/javascript",
+          "/style.css": "text/css", "/favicon.svg": "image/svg+xml"}
 CONFIRM_APPLY, CONFIRM_UNDO = "REPLICATE", "UNDO"
+
+# Theme ids this build knows about: the 7 OKLCH-generated palettes plus this app's own
+# default ("bridge"), plus the two flat design-language skins. Kept in sync by hand with
+# the THEMES list in web/theme.js - adding a theme there means adding its id here too.
+THEME_IDS = {"bridge", "aurora", "nebula", "solar", "phosphor", "graphite", "glacier", "daylight",
+             "clarity", "classic"}
+DEFAULT_PREFS = {"theme": "bridge", "shift": 0, "glow": 100, "motion": "auto", "quality": "auto", "density": "comfortable"}
+PREFS_CHECKS = {
+    "theme": lambda v: v in THEME_IDS,
+    "shift": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and -180 <= v <= 180,
+    "glow": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 160,
+    "motion": lambda v: v in ("auto", "full", "calm", "off"),
+    "quality": lambda v: v in ("auto", "full", "lite"),
+    "density": lambda v: v in ("comfortable", "compact"),
+}
+
+
+def prefs_path():
+    d = Path(os.environ.get("VCFA_HOME", Path.home() / ".vcfa-folder-replication"))
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "prefs.json"
+
+
+def load_prefs():
+    p = prefs_path()
+    if p.exists():
+        try:
+            saved = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                return {**DEFAULT_PREFS, **{k: v for k, v in saved.items() if k in PREFS_CHECKS and PREFS_CHECKS[k](v)}}
+        except (OSError, json.JSONDecodeError):
+            pass
+    return dict(DEFAULT_PREFS)
+
+
+def validate_prefs(current, patch):
+    if not isinstance(patch, dict):
+        raise ApiError("Malformed preferences.")
+    out = dict(current)
+    for k, v in patch.items():
+        if k not in PREFS_CHECKS:
+            continue  # forward-compatible: ignore anything this build doesn't recognise
+        if not PREFS_CHECKS[k](v):
+            raise ApiError("Bad preference value for '%s'." % k)
+        out[k] = int(v) if k in ("shift", "glow") else v
+    return out
 
 
 class ApiError(Exception):
@@ -36,6 +85,7 @@ class AppState:
     def __init__(self):
         self.lock = threading.RLock()
         self.demo = False
+        self.prefs = load_prefs()  # appearance only; survives demo toggles and reset()
         self.reset()
 
     def reset(self):
@@ -43,6 +93,10 @@ class AppState:
         self.plan = None
         self.job = None
         self.last_run = None
+        self.selection = {}        # {dc_name: [path, ...]} - folders the user chose to replicate;
+        self.selection_pruned = 0  # empty/absent dc = not part of this run. Nothing picked -> empty plan.
+        self.target_snapshot = None  # a target capture cached for the Select step's live preview only -
+        # never read by make_plan()/start_job(), which always re-capture the target fresh before a real run.
 
     @staticmethod
     def _blank():
@@ -60,8 +114,17 @@ class AppState:
                     "captured": summarize(s["inventory"]) if s["inventory"] else None,
                     "captured_at": s["inventory"]["captured_at"] if s["inventory"] else None}
         j = self.job
-        return {"version": __version__, "demo": self.demo, "source": side(self.side["source"]),
-                "target": side(self.side["target"]), "plan": self.plan,
+        preview = None
+        if self.target_snapshot is not None and self.side["source"]["inventory"]:
+            try:  # a view purely for Select's "what would land on the target" panel - never self.plan
+                preview = build_plan(self.side["source"]["inventory"], self.target_snapshot, selection=self.selection)
+            except SelectionError:
+                preview = None  # a capture/selection race between requests; the next refresh recovers
+        return {"version": __version__, "demo": self.demo, "prefs": self.prefs, "source": side(self.side["source"]),
+                "target": side(self.side["target"]), "plan": self.plan, "preview": preview,
+                "has_target_snapshot": self.target_snapshot is not None,
+                "selection": self.selection, "selection_total": sum(len(v) for v in self.selection.values()),
+                "selection_pruned": self.selection_pruned,
                 "job": None if not j else {k: j[k] for k in ("kind", "state", "done", "total", "log", "result")},
                 "can_undo": bool(self.last_run and not self.last_run.get("dry_run") and not self.last_run.get("undone")
                                  and self.last_run.get("counts", {}).get("created"))}
@@ -73,6 +136,22 @@ class AppState:
             s["backend"].close()
         s.update(backend=backend, kind=kind, info=backend.info() if backend else None, inventory=None)
         self.plan = None
+        if role == "source":
+            self.selection, self.selection_pruned = {}, 0  # a new source backend invalidates any prior selection
+        else:
+            self.target_snapshot = None  # a new target backend invalidates the cached preview snapshot
+
+    def _prune_selection(self, inv):
+        """Keep only selected paths that still exist in a freshly (re)captured source
+        inventory, dropping the rest; never silently keep acting on a stale selection."""
+        valid = {d["name"]: {tuple(f) for f in d["folders"]} for d in inv["datacenters"]}
+        cleaned, dropped = {}, 0
+        for dc, paths in self.selection.items():
+            kept = [p for p in paths if dc in valid and tuple(p) in valid[dc]]
+            dropped += len(paths) - len(kept)
+            if kept:
+                cleaned[dc] = kept
+        self.selection, self.selection_pruned = cleaned, dropped
 
     def start_demo(self):
         with self.lock:
@@ -115,6 +194,8 @@ class AppState:
                 raise ApiError("%s is not connected." % role.title())
             s["inventory"] = s["backend"].capture()
             self.plan = None
+            if role == "source":
+                self._prune_selection(s["inventory"])
             return s["inventory"]
 
     def load_capture(self, inv):
@@ -130,6 +211,56 @@ class AppState:
                 s["backend"].close()
             s.update(backend=None, kind="file", info={**inv["vcenter"], "from_file": True}, inventory=inv)
             self.plan = None
+            self._prune_selection(inv)
+
+    def select(self, selection):
+        """Replace the set of source folders chosen for replication. ``selection`` comes
+        from the browser, so every bit of its shape and content is checked against the
+        current source capture before it is trusted."""
+        with self.lock:
+            src = self.side["source"]
+            if not src["inventory"]:
+                raise ApiError("Capture the source first.")
+            if not isinstance(selection, dict):
+                raise ApiError("Malformed selection.")
+            valid = {d["name"]: {tuple(f) for f in d["folders"]} for d in src["inventory"]["datacenters"]}
+            cleaned = {}
+            for dc, paths in selection.items():
+                if dc not in valid:
+                    raise ApiError("Unknown datacenter: %s" % dc)
+                if not isinstance(paths, list):
+                    raise ApiError("Malformed selection.")
+                out = []
+                for p in paths:
+                    if not (isinstance(p, list) and p and all(isinstance(s, str) and s for s in p)):
+                        raise ApiError("Malformed selection.")
+                    if tuple(p) not in valid[dc]:
+                        raise ApiError("Folder not found in this capture: %s/%s" % (dc, "/".join(p)))
+                    out.append(p)
+                if out:
+                    cleaned[dc] = out
+            self.selection, self.selection_pruned, self.plan = cleaned, 0, None
+
+    def snapshot_target(self):
+        """Capture the target once for Select's live preview. Called when Select is first
+        opened and from its "Re-read target" button only - never per checkbox click, and
+        never consulted by make_plan()/start_job(), which always re-capture the target live
+        immediately before a real run."""
+        with self.lock:
+            tgt = self.side["target"]["backend"]
+            if not tgt:
+                raise ApiError("The target must be connected.")
+            self.target_snapshot = tgt.capture()
+            return self.target_snapshot
+
+    def set_prefs(self, patch):
+        with self.lock:
+            self.prefs = validate_prefs(self.prefs, patch)
+            try:
+                prefs_path().write_text(json.dumps(self.prefs), encoding="utf-8")
+            except OSError:
+                pass  # appearance only; a save failure here must never break the app
+            return self.prefs
 
     def make_plan(self):
         with self.lock:
@@ -139,7 +270,9 @@ class AppState:
             if not tgt["backend"]:
                 raise ApiError("The target must be connected.")
             tgt["inventory"] = tgt["backend"].capture()  # always fresh
-            self.plan = build_plan(src["inventory"], tgt["inventory"])
+            # Always re-read self.selection here (never take a plan/selection the caller
+            # computed earlier) so a real apply can never run against a stale selection.
+            self.plan = build_plan(src["inventory"], tgt["inventory"], selection=self.selection)
             return self.plan
 
     def start_job(self, kind, dry_run=False):
@@ -167,10 +300,12 @@ class AppState:
             try:
                 if kind == "apply":
                     res = executor.execute(plan, tgt, dry_run=dry_run, progress=progress)
-                    self.last_run = res
+                    if not dry_run:  # a dry run (incl. one after a real apply) must never replace last_run
+                        self.last_run = res
                 else:
                     res = executor.rollback(self.last_run, tgt, progress=progress)
-                    self.last_run["undone"] = True
+                    if res["ok"]:  # a failed/partial rollback must keep the Undo button available to retry
+                        self.last_run["undone"] = True
                 with self.lock:  # refresh the plan first, so "done" always comes with the new truth
                     try:
                         self.make_plan()
@@ -219,7 +354,12 @@ def make_server(state, token, port=0):
             if u.path == "/":
                 if not self._authed(q):
                     return self._send(403, "Open the exact link printed by the app (it contains a one-time key).", "text/plain")
-                return self._send(200, (WEB / "index.html").read_bytes(), "text/html")
+                # Stamp the saved appearance prefs into the page before first paint (read by
+                # theme.js, loaded synchronously in <head>) so a light-theme user never sees a
+                # dark flash: CSP forbids an inline <script>, so this is a plain HTML attribute.
+                page = (WEB / "index.html").read_text(encoding="utf-8")
+                page = page.replace("__PREFS__", html.escape(json.dumps(state.prefs), quote=True))
+                return self._send(200, page.encode("utf-8"), "text/html")
             if u.path in STATIC:
                 return self._send(200, (WEB / u.path[1:]).read_bytes(), STATIC[u.path])
             if not u.path.startswith("/api/"):
@@ -273,6 +413,12 @@ def make_server(state, token, port=0):
                     state.capture(role)
                 elif p == "/api/load-capture":
                     state.load_capture(body.get("inventory"))
+                elif p == "/api/select":
+                    state.select(body.get("selection"))
+                elif p == "/api/snapshot-target":
+                    state.snapshot_target()
+                elif p == "/api/prefs":
+                    state.set_prefs(body.get("prefs") or {})
                 elif p == "/api/plan":
                     state.make_plan()
                 elif p == "/api/apply":
@@ -289,7 +435,7 @@ def make_server(state, token, port=0):
                 self._send(200, state.view())
             except ApiError as e:
                 self._send(e.status, {"error": str(e)})
-            except (BackendError, InventoryError) as e:
+            except (BackendError, InventoryError, SelectionError) as e:
                 self._send(400, {"error": str(e)})
             except json.JSONDecodeError:
                 self._send(400, {"error": "Malformed request."})

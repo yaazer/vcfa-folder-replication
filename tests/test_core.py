@@ -3,7 +3,7 @@ import pytest
 from vcfa_folder_replication import executor
 from vcfa_folder_replication.backends import BackendError, DemoBackend
 from vcfa_folder_replication.model import InventoryError, summarize, to_csv, validate_inventory
-from vcfa_folder_replication.planner import build_plan
+from vcfa_folder_replication.planner import SelectionError, build_plan, expand_roots
 
 
 @pytest.fixture(autouse=True)
@@ -25,8 +25,51 @@ def test_plan_covers_every_outcome():
     assert by[("DC-East", "Development")]["status"] == "conflict"       # target has 'development'
     assert by[("DC-East", "Development/Web")]["status"] == "blocked"
     assert any(d["name"] == "DC-Branch" and d["status"] == "missing_dc" for d in plan["datacenters"])
-    assert [e["path"] for e in plan["extras"]] == [["Lab-Sandbox"], ["development"]] or plan["summary"]["extra"] >= 1
+    assert [e["path"] for e in plan["extras"]] == [["Lab-Sandbox"]]  # 'development' matches source's 'Development'
     assert plan["summary"]["create"] > 10
+    assert not plan["nothing_selected"]
+
+
+def test_selection_scopes_to_chosen_subtree():
+    s, t = pair()
+    plan = build_plan(s.capture(), t.capture(), selection={"DC-East": [["Production", "Database", "Oracle"]]})
+    assert [d["name"] for d in plan["datacenters"]] == ["DC-East"]  # DC-West/DC-Branch left out entirely
+    by = {tuple(a["path"]): a for a in plan["actions"]}
+    assert set(by) == {("Production",), ("Production", "Database"), ("Production", "Database", "Oracle")}
+    assert by[("Production",)]["status"] == "exists" and by[("Production",)]["origin"] == "ancestor"
+    assert by[("Production", "Database")]["status"] == "create" and by[("Production", "Database")]["origin"] == "ancestor"
+    assert by[("Production", "Database", "Oracle")]["origin"] == "selected"
+    assert plan["summary"]["create"] == 2
+    assert not plan["nothing_selected"]
+    # DC-East is in scope, so everything outside the chosen subtree shows as untouched, not replicated
+    assert {tuple(e["path"]) for e in plan["extras"]} == {
+        ("Production", "Web"), ("development",), ("Lab-Sandbox",), ("Templates",)}
+
+
+def test_empty_selection_replicates_nothing():
+    s, t = pair()
+    plan = build_plan(s.capture(), t.capture(), selection={})
+    assert plan["actions"] == [] and plan["datacenters"] == [] and plan["extras"] == []
+    assert plan["nothing_selected"]
+
+
+def test_selection_rejects_a_root_not_in_the_capture():
+    s, t = pair()
+    with pytest.raises(SelectionError):
+        build_plan(s.capture(), t.capture(), selection={"DC-East": [["Nonexistent"]]})
+
+
+def test_selection_rejects_a_typo_d_datacenter_even_when_mixed_with_a_valid_one():
+    # A typo must raise, not silently replicate only the datacenters it did recognise.
+    s, t = pair()
+    with pytest.raises(SelectionError):
+        build_plan(s.capture(), t.capture(),
+                   selection={"DC-East": [["Production"]], "DC-Wset": [["Production"]]})
+
+
+def test_expand_roots_includes_descendants_only():
+    folders = [["A"], ["A", "B"], ["A", "B", "C"], ["A", "D"]]
+    assert expand_roots(folders, [["A", "B"]]) == {("A", "B"), ("A", "B", "C")}
 
 
 def test_dry_run_writes_nothing():

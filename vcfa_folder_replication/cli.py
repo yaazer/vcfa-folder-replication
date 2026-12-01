@@ -9,9 +9,41 @@ import sys
 from . import __version__, executor
 from .backends import BackendError, DemoBackend
 from .model import InventoryError, path_str, summarize, to_csv, validate_inventory
-from .planner import build_plan
+from .planner import SelectionError, build_plan
 
 SYMBOL = {"create": "[+]", "exists": "[=]", "conflict": "[!]", "blocked": "[-]"}
+
+
+def parse_only(value):
+    dc, sep, path = value.partition(":")
+    dc, path = dc.strip(), path.strip().strip("/")
+    if not sep or not dc or not path:
+        raise SystemExit("error: --only must be DATACENTER:path, e.g. --only \"DC-East:Production/Web\"")
+    return dc, path.split("/")
+
+
+def resolve_selection(a):
+    """None means no restriction (--all); otherwise a {dc: [root, ...]} selection for
+    build_plan, which expands each root to itself plus its descendants. Replicating
+    everything is no longer the default - one of --all/--only is required."""
+    if a.only and a.all:
+        raise SystemExit("error: pass --all or one or more --only, not both.")
+    if not a.only and not a.all:
+        raise SystemExit("error: pass --all to replicate the entire source tree, or one or more "
+                          "--only DATACENTER:path to replicate specific folder trees.")
+    if a.all:
+        return None
+    selection = {}
+    for v in a.only:
+        dc, path = parse_only(v)
+        selection.setdefault(dc, []).append(path)
+    return selection
+
+
+def add_selection(p):
+    p.add_argument("--only", action="append", default=[], metavar="DATACENTER:path",
+                   help="replicate only this folder and its subtree (repeatable)")
+    p.add_argument("--all", action="store_true", help="replicate the entire source tree (no selection)")
 
 
 def add_endpoint(p, prefix, label):
@@ -61,11 +93,16 @@ def target_backend(args):
 def print_plan(plan):
     s = plan["summary"]
     print("\nPlan: %s  ->  %s" % (plan["source_host"], plan["target_host"]))
+    if plan.get("nothing_selected"):
+        print("Nothing selected - pass --all or one or more --only DATACENTER:path.")
+        return
     for d in plan["datacenters"]:
         if d["status"] == "missing_dc":
             print("[x] Datacenter %s: %s" % (d["name"], d["reason"]))
     for a in plan["actions"]:
         line = "%s %s/%s" % (SYMBOL[a["status"]], a["dc"], path_str(a["path"]))
+        if a.get("origin") == "ancestor":
+            line += "   (required parent - not one you picked, but needed to create it)"
         print(line + ("   <- " + a["reason"] if a["reason"] else ""))
     for e in plan["extras"]:
         print("[ ] (only on target, left alone) %s/%s" % (e["dc"], path_str(e["path"])))
@@ -91,18 +128,20 @@ def cmd_capture(a):
 
 
 def cmd_plan(a):
+    selection = resolve_selection(a)
     tgt = target_backend(a)
     try:
-        print_plan(build_plan(source_inventory(a), tgt.capture()))
+        print_plan(build_plan(source_inventory(a), tgt.capture(), selection=selection))
     finally:
         tgt.close()
 
 
 def cmd_apply(a):
+    selection = resolve_selection(a)
     src = source_inventory(a)
     tgt = target_backend(a)
     try:
-        plan = build_plan(src, tgt.capture())
+        plan = build_plan(src, tgt.capture(), selection=selection)
         print_plan(plan)
         n = plan["summary"]["create"]
         if not n:
@@ -169,6 +208,7 @@ def main(argv=None):
         add_endpoint(s, "source-", "Source")
         add_endpoint(s, "target-", "Target")
         s.add_argument("--demo", action="store_true", help="use the built-in simulated vCenters")
+        add_selection(s)
         if name == "apply":
             s.add_argument("--yes", action="store_true", help="actually create the folders")
         s.set_defaults(fn=fn)
@@ -185,7 +225,7 @@ def main(argv=None):
         args = p.parse_args(["gui"])
     try:
         args.fn(args)
-    except (BackendError, InventoryError, OSError, json.JSONDecodeError) as e:
+    except (BackendError, InventoryError, SelectionError, OSError, json.JSONDecodeError) as e:
         print("error:", e, file=sys.stderr)
         return 1
     return 0

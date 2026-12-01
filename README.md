@@ -1,11 +1,17 @@
 # vcfa-folder-replication
 
-Capture the **VM folder structure** of one vCenter and recreate it, one-to-one, on another.
-Works with **vCenter Server 8.0 and 9.0** (either direction), on **Linux and Windows**, with a
-point-and-click GUI, a scriptable CLI, and a **demo mode** that needs no vCenter at all.
+*VCFA Folder Bridge* - capture the **VM folder structure** of one vCenter and selectively
+recreate it on another. You pick exactly which folder trees get replicated; nothing is copied
+by default. Works with **vCenter Server 8.0 and 9.0** (either direction), on **Linux and
+Windows**, with a point-and-click GUI, a scriptable CLI, and a **demo mode** that needs no
+vCenter at all.
+
+A companion to **VCFA Import**, sharing its design language: Import moves VMs into VCF
+Automation namespaces; this tool moves the *folder structure they live in*. The two are
+independent - neither depends on the other or talks to it.
 
 ```
- vCenter 8.0 (source) ──read-only──▶ capture ──▶ plan (diff) ──▶ create missing folders ──▶ vCenter 9.0 (target)
+ vCenter 8.0 (source) ──read-only──▶ capture ──▶ select the folders you want ──▶ plan (diff) ──▶ create them ──▶ vCenter 9.0 (target)
 ```
 
 ## Quick start
@@ -33,7 +39,11 @@ Then run `vcfa-folders` (or use the Windows shortcut). It opens the GUI in your 
 
 1. **Connect** to the source and target vCenters (or load a previously saved capture file as the source).
 2. **Capture** (read-only): every datacenter's VM folders and VMs. Export as `.json` (re-loadable) or `.csv` (Excel) - this doubles as an inventory report.
-3. **Review the plan** (read-only): the target is re-read and each source folder is labelled:
+3. **Select**: check exactly which folder trees to replicate. Checking a folder includes everything inside it; its
+   parent folders are pulled in automatically (they have to exist for the folder to be created at all) but are
+   never added to the plan beyond what's needed. **Nothing is selected by default** - a datacenter you don't touch
+   here plays no part in the run at all, no matter what's on its target.
+4. **Review the plan** (read-only): the target is re-read and each selected folder is labelled:
 
    | Label | Meaning | What happens |
    |---|---|---|
@@ -41,13 +51,17 @@ Then run `vcfa-folders` (or use the Windows shortcut). It opens the GUI in your 
    | `=` exists | already there | nothing |
    | `!` conflict | target has the same name differing only by letter case (or an illegal name) | **skipped** - never renamed or merged |
    | `-` blocked | inside a conflict | skipped |
-   | `x` datacenter missing | datacenter not on target | reported; **datacenters are never created** |
-   | `.` only on target | extra folder on target | left completely alone |
+   | `x` datacenter missing | a *selected* datacenter is not on the target | reported; **datacenters are never created** |
+   | `.` only on target | in scope but outside your selection | left completely alone |
 
-4. **Replicate**: a dry run shows exactly what would happen, then you type `REPLICATE` to run it. Afterwards the plan re-checks the target so you can see everything now reads "exists".
+5. **Replicate**: a dry run shows exactly what would happen, then you type `REPLICATE` to run it. Afterwards the plan re-checks the target (against your current selection, re-read fresh - a real run never acts on a stale plan) so you can see everything now reads "exists".
 
 ## Safety design
 
+- **Nothing is in scope unless you selected it.** The GUI starts every capture with nothing
+  checked; the CLI refuses `plan`/`apply` unless you pass `--all` or `--only`. A real run always
+  re-derives its plan from your current selection right before it writes anything, never from a
+  plan built earlier in the session.
 - **Only one write operation is ever used: create folder.** Nothing is renamed, moved, merged or deleted; VMs are never touched.
 - Backends are **read-only by default**; writes only work inside an explicit code path used by the apply step (enforced in code and covered by tests).
 - **Dry run first**, and a typed confirmation for the real run (`--yes` on the CLI).
@@ -66,11 +80,17 @@ Then run `vcfa-folders` (or use the Windows shortcut). It opens the GUI in your 
 
 ```bash
 vcfa-folders capture --host vc8.example.com --user svc-ro@vsphere.local -o vc8.capture.json   # or .csv
-vcfa-folders plan  --source-file vc8.capture.json --target-host vc9.example.com --target-user svc-folders@vsphere.local
-vcfa-folders apply --source-file vc8.capture.json --target-host vc9.example.com --target-user svc-folders@vsphere.local          # dry run
-vcfa-folders apply --source-file vc8.capture.json --target-host vc9.example.com --target-user svc-folders@vsphere.local --yes     # real run
+vcfa-folders plan  --source-file vc8.capture.json --target-host vc9.example.com --target-user svc-folders@vsphere.local --all
+vcfa-folders plan  --source-file vc8.capture.json --target-host vc9.example.com --target-user svc-folders@vsphere.local --only "DC1:Production/Web"
+vcfa-folders apply --source-file vc8.capture.json --target-host vc9.example.com --target-user svc-folders@vsphere.local --only "DC1:Production/Web"          # dry run
+vcfa-folders apply --source-file vc8.capture.json --target-host vc9.example.com --target-user svc-folders@vsphere.local --only "DC1:Production/Web" --yes   # real run
 vcfa-folders rollback --log ~/.vcfa-folder-replication/logs/apply-<time>.json --target-host vc9.example.com --target-user ... --yes
 ```
+
+`plan` and `apply` require you to say what's in scope: pass `--all` to replicate the entire
+source tree, or one or more repeatable `--only DATACENTER:path` to replicate specific folder
+trees (each expands to that folder plus everything inside it; parent folders are added
+automatically). A datacenter you don't mention in `--only` takes no part in the run.
 
 Live source instead of a file: use `--source-host/--source-user`. Passwords are prompted for, or read from an environment variable named by `--source-password-env` / `--target-password-env`. Add `--source-insecure` / `--target-insecure` / `--insecure` for self-signed certificates. `--demo` works on `plan`, `apply` and `capture`.
 
