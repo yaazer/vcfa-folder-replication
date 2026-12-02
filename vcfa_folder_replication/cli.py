@@ -40,10 +40,40 @@ def resolve_selection(a):
     return selection
 
 
+def resolve_dest_parent(a, selection, source):
+    """--dest-parent PATH nests everything under PATH on the target (applied to every
+    datacenter in scope); DATACENTER:PATH nests just that datacenter. Returns the
+    {dc: [segment, ...]} mapping build_plan expects, or None."""
+    if not a.dest_parent:
+        return None
+    in_scope = [d["name"] for d in source["datacenters"] if selection is None or selection.get(d["name"])]
+    out = {}
+    for v in a.dest_parent:
+        dc, sep, path = v.partition(":")
+        known = [d["name"] for d in source["datacenters"]]
+        if sep:  # DATACENTER:path - an unknown datacenter is a typo, never a folder name
+            if dc.strip() not in known:
+                raise SystemExit("error: --dest-parent: unknown datacenter '%s' (known: %s)." % (dc.strip(), ", ".join(known)))
+            targets = [dc.strip()]
+        else:
+            targets, path = in_scope, v  # bare path: applies to every datacenter in scope
+        segs = [s.strip() for s in path.strip().strip("/").split("/")]
+        if not all(segs):
+            raise SystemExit("error: --dest-parent must be a folder path like \"Migrated/SiteA\" "
+                             "or DATACENTER:path, with no empty segments.")
+        for t in targets:
+            out[t] = segs
+    return out
+
+
 def add_selection(p):
     p.add_argument("--only", action="append", default=[], metavar="DATACENTER:path",
                    help="replicate only this folder and its subtree (repeatable)")
     p.add_argument("--all", action="store_true", help="replicate the entire source tree (no selection)")
+    p.add_argument("--dest-parent", action="append", default=[], metavar="[DATACENTER:]path",
+                   help="nest everything replicated under this folder path on the target, e.g. "
+                        "Production/Web lands at <path>/Production/Web. Created if missing. "
+                        "Without a DATACENTER: prefix it applies to every datacenter in scope (repeatable)")
 
 
 def add_endpoint(p, prefix, label):
@@ -103,6 +133,10 @@ def print_plan(plan):
         line = "%s %s/%s" % (SYMBOL[a["status"]], a["dc"], path_str(a["path"]))
         if a.get("origin") == "ancestor":
             line += "   (required parent - not one you picked, but needed to create it)"
+        elif a.get("origin") == "dest_parent":
+            line += "   (destination parent you asked to nest under)"
+        elif a.get("source_path") is not None and a["source_path"] != a["path"]:
+            line += "   (from %s)" % path_str(a["source_path"])
         print(line + ("   <- " + a["reason"] if a["reason"] else ""))
     for e in plan["extras"]:
         print("[ ] (only on target, left alone) %s/%s" % (e["dc"], path_str(e["path"])))
@@ -131,7 +165,9 @@ def cmd_plan(a):
     selection = resolve_selection(a)
     tgt = target_backend(a)
     try:
-        print_plan(build_plan(source_inventory(a), tgt.capture(), selection=selection))
+        src = source_inventory(a)
+        print_plan(build_plan(src, tgt.capture(), selection=selection,
+                              dest_parent=resolve_dest_parent(a, selection, src)))
     finally:
         tgt.close()
 
@@ -141,7 +177,8 @@ def cmd_apply(a):
     src = source_inventory(a)
     tgt = target_backend(a)
     try:
-        plan = build_plan(src, tgt.capture(), selection=selection)
+        plan = build_plan(src, tgt.capture(), selection=selection,
+                          dest_parent=resolve_dest_parent(a, selection, src))
         print_plan(plan)
         n = plan["summary"]["create"]
         if not n:

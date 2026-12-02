@@ -177,3 +177,85 @@ def test_rollback_refuses_a_target_that_is_not_the_one_the_log_was_made_on():
     with pytest.raises(BackendError):
         executor.rollback(run, other)
     assert tuple(created_path) in other.dcs["DC-East"]["folders"]  # untouched
+
+
+# ---- nesting under a destination parent -------------------------------------------------
+
+def _plan_nested(parent, sel=None, dc="DC-East"):
+    s, t = pair()
+    sel = {dc: [["Production", "App"]]} if sel is None else sel
+    return s, t, build_plan(s.capture(), t.capture(), selection=sel, dest_parent={dc: parent})
+
+
+def test_dest_parent_missing_is_created_first_and_children_nest_under_it():
+    s, t, plan = _plan_nested(["Migrated", "SiteA"])
+    by = {tuple(a["path"]): a for a in plan["actions"]}
+    assert set(by) == {("Migrated",), ("Migrated", "SiteA"), ("Migrated", "SiteA", "Production"),
+                       ("Migrated", "SiteA", "Production", "App")}
+    assert by[("Migrated",)]["origin"] == "dest_parent" and by[("Migrated",)]["status"] == "create"
+    assert by[("Migrated", "SiteA")]["origin"] == "dest_parent" and by[("Migrated", "SiteA")]["source_path"] is None
+    nested = by[("Migrated", "SiteA", "Production", "App")]
+    assert nested["origin"] == "selected" and nested["source_path"] == ["Production", "App"]
+    assert by[("Migrated", "SiteA", "Production")]["origin"] == "ancestor"
+    assert plan["summary"]["create"] == 4  # nothing exists under the new parent yet
+    assert plan["dest_parent"] == {"DC-East": ["Migrated", "SiteA"]}
+
+
+def test_dest_parent_that_already_exists_is_exists():
+    s, t, plan = _plan_nested(["Production"])  # 'Production' exists on the demo target
+    by = {tuple(a["path"]): a for a in plan["actions"]}
+    assert by[("Production",)]["status"] == "exists" and by[("Production",)]["origin"] == "dest_parent"
+    assert by[("Production", "Production", "App")]["status"] == "create"
+
+
+def test_dest_parent_differing_only_by_case_conflicts_and_blocks_everything_below():
+    s, t, plan = _plan_nested(["PRODUCTION"])  # target has 'Production'
+    by = {tuple(a["path"]): a for a in plan["actions"]}
+    assert by[("PRODUCTION",)]["status"] == "conflict"
+    assert {a["status"] for a in plan["actions"] if len(a["path"]) > 1} == {"blocked"}
+    assert plan["summary"]["create"] == 0
+
+
+def test_dest_parent_applies_to_whole_datacenter_when_replicating_everything():
+    s, t = pair()
+    src = s.capture()
+    plan = build_plan(src, t.capture(), dest_parent={"DC-East": ["Nest"]})
+    east = [a for a in plan["actions"] if a["dc"] == "DC-East"]
+    assert all(a["path"][0] == "Nest" for a in east)
+    assert len(east) == len(next(d for d in src["datacenters"] if d["name"] == "DC-East")["folders"]) + 1
+    west = [a for a in plan["actions"] if a["dc"] == "DC-West"]
+    assert west and all(a["path"] == a["source_path"] for a in west)  # untouched dc stays 1:1
+
+
+def test_no_dest_parent_is_identical_to_before():
+    s, t = pair()
+    src, tgt = s.capture(), t.capture()
+    a = build_plan(src, tgt, selection={"DC-East": [["Production", "App"]]})
+    b = build_plan(src, tgt, selection={"DC-East": [["Production", "App"]]}, dest_parent={"DC-East": []})
+    assert a["actions"] == b["actions"] and a["dest_parent"] == {}
+    assert all(x["source_path"] == x["path"] for x in a["actions"])
+
+
+def test_dest_parent_unknown_datacenter_is_rejected():
+    s, t = pair()
+    with pytest.raises(SelectionError):
+        build_plan(s.capture(), t.capture(), dest_parent={"DC-Nope": ["X"]})
+
+
+def test_executor_creates_the_parent_before_its_children_and_rollback_removes_it_when_empty():
+    s, t, plan = _plan_nested(["Migrated", "SiteA"])
+    run = executor.execute(plan, t, dry_run=False)
+    assert run["ok"] and run["counts"]["created"] == 4
+    created = [tuple(e["path"]) for e in run["entries"] if e["result"] == "created"]
+    assert created.index(("Migrated",)) < created.index(("Migrated", "SiteA"))         < created.index(("Migrated", "SiteA", "Production")) < created.index(("Migrated", "SiteA", "Production", "App"))
+    assert ("Migrated", "SiteA", "Production", "App") in {tuple(f) for f in t.dcs["DC-East"]["folders"]}
+    rb = executor.rollback(run, t)
+    assert rb["counts"]["removed"] == 4 and rb["ok"]
+    assert ("Migrated",) not in {tuple(f) for f in t.dcs["DC-East"]["folders"]}
+
+
+def test_cli_dest_parent_typo_in_datacenter_is_rejected_not_made_a_folder_name():
+    from vcfa_folder_replication.cli import main
+    with pytest.raises(SystemExit) as e:
+        main(["plan", "--demo", "--only", "DC-East:Production", "--dest-parent", "DC-Esat:Migrated"])
+    assert "unknown datacenter" in str(e.value)

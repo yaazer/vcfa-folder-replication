@@ -95,6 +95,15 @@ source tree, or one or more repeatable `--only DATACENTER:path` to replicate spe
 trees (each expands to that folder plus everything inside it; parent folders are added
 automatically). A datacenter you don't mention in `--only` takes no part in the run.
 
+**Nesting under a parent folder on the target.** By default folders are copied 1:1. Add
+`--dest-parent "Migrated/SiteA"` (or `DATACENTER:path` to target one datacenter) to create
+everything inside that folder instead: `Production/Web` lands at `Migrated/SiteA/Production/Web`.
+The source tree keeps its own shape - it is prefixed, not re-rooted. The parent folders are
+created if missing (and show in the plan as *destination parent*); if one differs from an existing
+folder only by letter case it is a conflict and everything beneath it is skipped, as with any
+folder. Undo removes a parent this run created once it is empty. In the GUI, use the *Nest under*
+box on a datacenter in the target pane (it appears once you've selected folders there).
+
 Live source instead of a file: use `--source-host/--source-user`. Passwords are prompted for, or read from an environment variable named by `--source-password-env` / `--target-password-env`. Add `--source-insecure` / `--target-insecure` / `--insecure` for self-signed certificates. `--demo` works on `plan`, `apply` and `capture`.
 
 ## Scope and limits

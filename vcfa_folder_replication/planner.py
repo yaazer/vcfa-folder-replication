@@ -31,6 +31,20 @@ Each entry in a datacenter's list is a path (list of segments) the caller chose.
 descendants that exists in the source capture (``origin: "selected"``), then adds
 whatever ancestor folders are needed to create those paths at all
 (``origin: "ancestor"`` - the caller did not pick them, but they must exist first).
+
+Nesting under a destination parent
+----------------------------------
+``dest_parent={"DC1": ["Migrated", "SiteA"]}`` re-homes everything replicated in that
+datacenter beneath that folder path on the target: source ``Prod/Web`` lands at
+``Migrated/SiteA/Prod/Web``. The source tree keeps its own shape (plain prefixing, not
+re-rooting). The parent's own folders are planned like any other (exists / create /
+conflict) with ``origin: "dest_parent"``, so a missing parent is created first and a
+parent that differs only by case blocks everything beneath it. Without a ``dest_parent``
+entry a datacenter replicates 1:1 exactly as before.
+
+Every action's ``path`` is the folder's path *on the target* (what the executor and
+rollback act on); ``source_path`` is where it came from in the source (``None`` for the
+parent folders themselves).
 """
 
 from .model import MAX_NAME_LEN, path_str
@@ -65,7 +79,11 @@ def _required_ancestors(selected):
     return anc - selected
 
 
-def build_plan(source, target, selection=None):
+def build_plan(source, target, selection=None, dest_parent=None):
+    dest_parent = {dc: tuple(p) for dc, p in (dest_parent or {}).items() if p}
+    unknown_parent = set(dest_parent) - {d["name"] for d in source["datacenters"]}
+    if unknown_parent:
+        raise SelectionError("Unknown datacenter(s) in destination parent: %s" % ", ".join(sorted(unknown_parent)))
     tgt = {d["name"]: d for d in target["datacenters"]}
     actions, dcs, extras = [], [], []
     counts = {"create": 0, "exists": 0, "conflict": 0, "blocked": 0, "missing_dc": 0, "extra": 0}
@@ -89,6 +107,15 @@ def build_plan(source, target, selection=None):
             origin = {p: "selected" for p in selected}
             origin.update({p: "ancestor" for p in ancestors})
             effective = selected | ancestors
+        # Map every in-scope source folder to its place on the target. With no parent this
+        # is the identity, so behaviour is unchanged.
+        parent = dest_parent.get(name, ())
+        source_of = {parent + p: p for p in effective}
+        origin = {parent + p: o for p, o in origin.items()}
+        for i in range(1, len(parent) + 1):
+            origin[parent[:i]] = "dest_parent"
+            source_of[parent[:i]] = None
+        effective = set(origin)
         if name not in tgt:
             dcs.append({"name": name, "status": "missing_dc", "folders": len(effective), "reason":
                         "Datacenter '%s' does not exist on the target. Datacenters are never created by "
@@ -118,7 +145,8 @@ def build_plan(source, target, selection=None):
                 st = "create"
             status[p] = st
             counts[st] += 1
-            actions.append({"dc": name, "path": list(p), "status": st, "reason": reason, "origin": origin[p]})
+            actions.append({"dc": name, "path": list(p), "status": st, "reason": reason, "origin": origin[p],
+                            "source_path": None if source_of[p] is None else list(source_of[p])})
         source_lower = {_lower(p) for p in effective}
         for p in sorted(exact, key=lambda f: (len(f), f)):
             if _lower(p) not in source_lower:
@@ -127,4 +155,6 @@ def build_plan(source, target, selection=None):
 
     return {"actions": actions, "datacenters": dcs, "extras": extras, "summary": counts,
             "source_host": source["vcenter"].get("host"), "target_host": target["vcenter"].get("host"),
-            "nothing_selected": nothing_selected}
+            "nothing_selected": nothing_selected,
+            "dest_parent": {dc: list(p) for dc, p in dest_parent.items()
+                            if selection is None or selection.get(dc)}}

@@ -315,3 +315,41 @@ def test_exports_and_bad_input(srv):
     call(srv, "/api/demo", {"enable": False})
     assert call(srv, "/api/load-capture", {"inventory": {"schema": 7}})[0] == 400
     assert call(srv, "/api/connect", {"role": "source", "host": "", "user": "", "password": ""})[0] == 400
+
+
+def test_dest_parent_is_validated_and_drives_the_plan(srv):
+    base = srv
+    call(base, "/api/demo", {"enable": True})
+    call(base, "/api/capture", {"role": "source"})
+    call(base, "/api/select", {"selection": {"DC-East": [["Production", "App"]]}})
+    for bad in ({"DC-Nope": ["X"]}, ["X"], {"DC-East": "X"}, {"DC-East": [1]}, {"DC-East": ["a", ""]},
+                {"DC-East": ["a/b"]}, {"DC-East": ["x" * 81]}, {"DC-East": ["a\x00b"]}):
+        code, body = call(base, "/api/dest-parent", {"dest_parent": bad})
+        assert code == 400 and "error" in body, bad
+    code, st = call(base, "/api/dest-parent", {"dest_parent": {"DC-East": [" Migrated "]}})
+    assert code == 200 and st["dest_parent"] == {"DC-East": ["Migrated"]}
+    code, st = call(base, "/api/plan", {})
+    paths = {tuple(a["path"]) for a in st["plan"]["actions"]}
+    assert ("Migrated", "Production", "App") in paths and ("Production", "App") not in paths
+    # changing the parent invalidates a built plan; clearing it restores 1:1
+    code, st = call(base, "/api/dest-parent", {"dest_parent": {}})
+    assert st["plan"] is None and st["dest_parent"] == {}
+
+
+def test_dest_parent_requires_a_capture(srv):
+    call(srv, "/api/demo", {"enable": True})
+    assert call(srv, "/api/dest-parent", {"dest_parent": {}})[0] == 400
+
+
+def test_loading_another_capture_prunes_a_stale_dest_parent():
+    state = AppState()
+    state.start_demo()
+    state.capture("source")
+    state.select({"DC-East": [["Production"]]})
+    state.set_dest_parent({"DC-East": ["Nest"]})
+    state.demo = False  # load_capture is refused in demo mode; swap in a capture with other datacenters
+    other = json.loads(json.dumps(state.side["source"]["inventory"]))
+    other["datacenters"] = [{"name": "DC-Other", "folders": [["X"]], "vms": []}]
+    state.load_capture(other)
+    assert state.dest_parent == {}
+    assert state.view()["dest_parent"] == {}
