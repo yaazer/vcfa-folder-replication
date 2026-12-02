@@ -4,9 +4,10 @@
 
 const TOKEN = new URLSearchParams(location.search).get('t') || '';
 let S = null;                       // server state
-let view = 'connect';               // connect | capture | select | plan | apply
-const ui = { form: { source: { port: 443 }, target: { port: 443 } }, mode: { source: 'live' }, dc: null, sel: null,
-             q: '', filter: 'all', busy: null, confirm: '', undoConfirm: '', lastPruned: 0, open: {} };
+let view = 'workspace';             // workspace | plan | apply
+const ui = { form: { source: { port: 443 }, target: { port: 443 } }, mode: { source: 'live' },
+             srcQ: '', tgtQ: '', filter: 'all', busy: null, confirm: '', undoConfirm: '', lastPruned: 0,
+             open: {}, drag: null };
 
 const el = (tag, props, ...kids) => {
   const e = document.createElement(tag);
@@ -42,11 +43,15 @@ async function act(label, fn) {
   await refresh();
 }
 async function refresh() {
+  const prevJob = S && S.job;
   S = await api('/api/state');
   if (S.selection_pruned && S.selection_pruned !== ui.lastPruned) {
     toast(plural(S.selection_pruned, 'selected folder') + ' no longer exist in this capture and were dropped.');
   }
   ui.lastPruned = S.selection_pruned || 0;
+  // a run can create/remove folders on the target, so the cached read-only target
+  // tree is stale the moment a job finishes - drop it and let the workspace refetch.
+  if (prevJob && prevJob.state === 'running' && S.job && S.job.state !== 'running') tgtInv = null;
   const busy = S.job && S.job.state === 'running';
   if (busy) document.body.dataset.busy = '1'; else delete document.body.dataset.busy;
   render();
@@ -55,7 +60,8 @@ async function refresh() {
 
 /* ---------- helpers ---------- */
 const TAG = { create: ['ok', 'will be created'], exists: ['', 'already exists'], conflict: ['warn', 'conflict'],
-              blocked: ['bad', 'blocked'], missing_dc: ['bad', 'datacenter missing'], extra: ['info', 'only on target'] };
+              blocked: ['bad', 'blocked'], missing_dc: ['bad', 'datacenter missing'], extra: ['info', 'only on target'],
+              pending: ['', 'selected'] };
 const tagEl = (status, text) => { const [cls, title] = TAG[status];
   return el('span', { class: 'tag' + (cls ? ' ' + cls : ''), title }, text || title); };
 const pstr = p => p.join('/');
@@ -67,6 +73,39 @@ function buildTree(paths) {
   return root;
 }
 const sortedKids = n => [...n.children.values()].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+function vmsByPath(dcInv) {
+  const m = new Map();
+  for (const v of dcInv.vms) { const k = pstr(v.path); (m.get(k) || m.set(k, []).get(k)).push(v); }
+  return m;
+}
+function keepSet(paths, vmsBy, q) {
+  if (!q) return null;
+  const ql = q.toLowerCase(), keep = new Set();
+  for (const p of paths) {
+    const hit = pstr(p).toLowerCase().includes(ql) || (vmsBy.get(pstr(p)) || []).some(v => v.name.toLowerCase().includes(ql));
+    if (hit) for (let i = 1; i <= p.length; i++) keep.add(pstr(p.slice(0, i)));
+  }
+  return keep;
+}
+function searchBox(value, onInput, key) {
+  return el('input', { type: 'search', class: 'input', placeholder: 'Search folders or VMs…', 'aria-label': 'Search', value, 'data-search-key': key,
+    oninput: e => { const c = e.target.selectionStart; onInput(e.target.value);
+      const n = document.querySelector('[data-search-key="' + key + '"]'); if (n) { n.focus(); n.setSelectionRange(c, c); } } });
+}
+
+/* -- small line-icon glyphs (no external assets, no branded icon art - generic
+   folder/VM/datacenter shapes only) so the two trees read like an inventory browser. */
+const ICON_FOLDER = '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M1.5 4A1.5 1.5 0 0 1 3 2.5h3.1a1.5 1.5 0 0 1 1.2.6l.7.9H13A1.5 1.5 0 0 1 14.5 5.5v7A1.5 1.5 0 0 1 13 14H3A1.5 1.5 0 0 1 1.5 12.5V4Z"/></svg>';
+const ICON_VM = '<svg viewBox="0 0 16 16" fill="currentColor"><rect x="1.5" y="2.4" width="13" height="4.6" rx="1"/><rect x="1.5" y="9" width="13" height="4.6" rx="1"/></svg>';
+const ICON_DC = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="2" y="1.5" width="12" height="13" rx="1.3"/><line x1="4.2" y1="4.6" x2="11.8" y2="4.6"/><line x1="4.2" y1="8" x2="11.8" y2="8"/><line x1="4.2" y1="11.4" x2="11.8" y2="11.4"/></svg>';
+function iconEl(cls, svg) { return elHTML('span', { class: 'w-ic ' + cls }, svg); }
+function vmRowEl(v) {
+  return el('div', { class: 'w-row vm', title: v.guest || '' },
+    el('span', { class: 'w-indent' }),
+    iconEl('vm', ICON_VM),
+    el('span', { class: 'nm' }, v.name + (v.template ? ' (template)' : '')),
+    el('span', { class: 'pwr-dot' + (v.power === 'poweredOn' ? ' on' : ''), title: (v.power || '').replace('powered', '') || 'unknown power state' }));
+}
 
 /* ---------- selection (client side of /api/select) ---------- */
 function dcFolders(dc) { const d = invCache && invCache.datacenters.find(x => x.name === dc); return d ? d.folders : []; }
@@ -77,15 +116,30 @@ function checkState(dc, path) {
   for (const s of sel) if (s.startsWith(p + '/')) return 'mid';
   return 'off';
 }
-function toggleNode(dc, path) {
+function selectNode(dc, path, startRect) {
+  /* Always turns a folder (and everything inside it) ON - used by drag/drop and the
+     "+" button. Idempotent: dropping an already-selected folder again is a no-op.
+     startRect (a DOMRect, from wherever the gesture began) triggers the "where did it
+     land" flight once the target tree re-renders with this folder in it. */
   const p = pstr(path), folders = dcFolders(dc), sel = dcSelSet(dc);
-  const turningOn = !sel.has(p);
   const result = [];
   for (const f of folders) {
     const fp = pstr(f);
-    const within = fp === p || fp.startsWith(p + '/');
-    if (within ? turningOn : sel.has(fp)) result.push(f);
+    if (fp === p || fp.startsWith(p + '/') || sel.has(fp)) result.push(f);
   }
+  const next = { ...S.selection };
+  if (result.length) next[dc] = result; else delete next[dc];
+  if (startRect) {
+    ui.fly = { key: dc + '\u0000' + p, fromRect: startRect, name: path.length ? path[path.length - 1] : dc, t: Date.now() };
+    // the landing row must actually be visible once the target re-renders, so force every
+    // ancestor folder open there (the node's own default-open threshold is enough for itself)
+    for (let i = 1; i < path.length; i++) ui.open['wtgt:' + dc + '\u0000' + pstr(path.slice(0, i))] = true;
+  }
+  pushSelection(next);
+}
+function deselectNode(dc, path) {
+  const p = pstr(path), folders = dcFolders(dc), sel = dcSelSet(dc);
+  const result = folders.filter(f => { const fp = pstr(f); return sel.has(fp) && fp !== p && !fp.startsWith(p + '/'); });
   const next = { ...S.selection };
   if (result.length) next[dc] = result; else delete next[dc];
   pushSelection(next);
@@ -103,7 +157,7 @@ function selCounts(dc) {
   return { folders: sel.size, vms: d.vms.filter(v => sel.has(pstr(v.path))).length };
 }
 
-/* ---------- shared: which-goes-where (route banner + two-column diff) ---------- */
+/* ---------- shared: which-goes-where (route banner + per-DC move list) ---------- */
 function elHTML(tag, props, htmlStr) {
   // ONLY for small, fixed, non-user-data markup (the SVG glyphs below) - every piece of
   // text that comes from vCenter (folder/VM names) must keep going through el()/textContent.
@@ -120,13 +174,15 @@ function crumbsEl(path) {
   return wrap;
 }
 const MV_ICON = { create: '+', exists: '✓', conflict: '!', blocked: '!' };
-function moveRow(a) {
+function moveRow(a, opts) {
+  opts = opts || {};
   return el('div', { class: 'moverow' + (a.origin === 'ancestor' ? ' ancestor' : '') },
     el('span', { class: 'mv-icon' }, MV_ICON[a.status] || ''),
     crumbsEl(a.path),
     a.origin === 'ancestor' ? el('span', { class: 'tag', title: 'Pulled in automatically - it must exist before ' + pstr(a.path) + ' can be created' }, 'needed parent') : null,
     el('span', { class: 'grow' }),
     tagEl(a.status),
+    opts.onRemove ? el('button', { class: 'w-remove', title: 'Remove from selection', onclick: opts.onRemove }, '✕') : null,
     a.reason ? el('span', { class: 'why' }, a.reason) : null);
 }
 function dcCounts(actions) {
@@ -145,9 +201,9 @@ function dcSummary(c) {
 function moveList(plan, opts) {
   /* plan: {actions, datacenters, extras} - every datacenter in the selection, in order, so
      "which folder, which direction, which DC" never needs a tab click to answer.
-     opts: filter(status)->bool, showExtras, emptyText */
+     opts: filter(status)->bool, showExtras, emptyText, scrollKey */
   opts = opts || {};
-  const box = el('div', { class: 'movelist' });
+  const box = el('div', { class: 'movelist', 'data-scroll-key': opts.scrollKey || null });
   if (!plan.datacenters.length) { box.append(el('p', { class: 'muted', style: 'padding:8px' }, opts.emptyText || 'Nothing in scope.')); return box; }
   plan.datacenters.forEach(dc => {
     const all = plan.actions.filter(a => a.dc === dc.name);
@@ -173,9 +229,8 @@ function routeBanner(opts) {
   opts = opts || {};
   const src = S.source, tgt = S.target;
   const kindTag = (s) => s.kind === 'demo' ? ' · demo' : s.kind === 'file' ? ' · file' : '';
-  const phase = -(Date.now() % 1100);
   const arrow = elHTML('div', { class: 'route-arrow', onclick: opts.onArrow || null },
-    '<svg viewBox="0 0 110 22"><line class="fl" x1="2" y1="11" x2="96" y2="11" style="animation-delay:' + phase + 'ms"/><path class="hd" d="M94 5 L108 11 L94 17 Z"/></svg>');
+    '<svg viewBox="0 0 110 22"><line class="fl" x1="2" y1="11" x2="96" y2="11"/><path class="hd" d="M94 5 L108 11 L94 17 Z"/></svg>');
   if (opts.label) arrow.append(el('small', {}, opts.label));
   const side = (cls, icon, title, host) => el('div', { class: 'route-side ' + cls }, el('span', { class: 'ric' }, icon),
     el('div', { class: 'rt' }, el('b', {}, title), el('span', { title: host }, host)));
@@ -190,15 +245,13 @@ function routeBanner(opts) {
 
 /* ---------- steps (sidebar nav + topbar) ---------- */
 const STEPS = [
-  ['connect', 'Connect', 'Connect vCenters', 'Pick the source and target vCenters.'],
-  ['capture', 'Capture', 'Capture the source', 'Read every VM folder and VM from the source — read-only.'],
-  ['select', 'Select', 'Choose what to replicate', 'Pick exactly which folder trees to copy. Nothing is selected by default.'],
+  ['workspace', 'Workspace', 'Choose what to replicate', 'Connect, capture, and drag folders from the source into the target to select them.'],
   ['plan', 'Review plan', 'Review the plan', 'See exactly what will be created before anything changes.'],
   ['apply', 'Replicate', 'Replicate the folders', 'The only step that writes anything.'],
 ];
 function reach(v) {
   const ready = S.source.connected && S.target.connected;
-  return { connect: true, capture: ready, select: ready && !!S.source.captured,
+  return { workspace: true,
            plan: ready && !!S.source.captured && S.selection_total > 0,
            apply: !!S.plan && !S.plan.nothing_selected }[v];
 }
@@ -208,11 +261,7 @@ function renderNav() {
   STEPS.forEach(([v, name], i) => {
     const done = idx > i && reach(v);
     nav.append(el('button', { class: 'nav-item' + (view === v ? ' active' : ''), disabled: !reach(v),
-      'aria-current': view === v ? 'step' : false, onclick: () => {
-        if (v === 'select' && !S.has_target_snapshot && !ui.busy) {
-          act('snap', () => api('/api/snapshot-target', {})).then(() => { view = 'select'; render(); });
-        } else { view = v; render(); }
-      } },
+      'aria-current': view === v ? 'step' : false, onclick: () => { view = v; render(); } },
       el('span', { class: 'nav-step' + (done ? ' done' : '') }, done ? '✓' : String(i + 1)),
       el('span', { class: 'name' }, name)));
   });
@@ -229,211 +278,319 @@ function renderSideFoot() {
     el('div', {}, 'Only ever creates empty folders (and, on Undo, removes just what it created, while still empty). Never touches a VM.'));
 }
 
-/* ---------- connect ---------- */
-function endpointCard(role) {
+/* ---------- workspace: connect + capture + drag-and-drop select, side by side ---------- */
+let invCache = null;  // source inventory: null = not loaded, false = load failed, object = loaded
+let tgtInv = null;    // target inventory - read-only reference tree for the right pane (same states)
+async function loadInv(role) {
+  try {
+    const inv = await api('/api/inventory?role=' + role);
+    if (role === 'target') tgtInv = inv; else invCache = inv;
+  } catch (e) {
+    if (role === 'target') tgtInv = false; else invCache = false;
+    toast(e.message);
+  }
+  render();
+}
+function loadError(role) {
+  return el('div', { class: 'wcapture' }, el('p', { class: 'note warn', style: 'font-size:12px' }, 'Could not load the inventory.'),
+    el('button', { class: 'btn sm mt', onclick: () => { if (role === 'target') tgtInv = null; else invCache = null; render(); } }, '↻ Retry'));
+}
+
+function connectForm(role) {
   const s = S[role], f = ui.form[role], isSrc = role === 'source';
-  const title = isSrc ? 'Source vCenter' : 'Target vCenter';
-  const card = el('div', { class: 'card' },
-    el('div', { class: 'card-h' }, el('h3', {}, (isSrc ? '① ' : '② ') + title)),
-    el('div', { class: 'card-b' }, el('p', { class: 'hint', style: 'margin-top:0' },
-      isSrc ? 'Where the folder structure is read FROM (read-only).' : 'Where the folders will be created.')));
-  const body = card.lastChild;
+  const wrap = el('div', { class: 'wconnect' });
   if (s.connected) {
     const i = s.info || {};
-    body.append(el('div', { class: 'row', style: 'gap:18px' },
-      el('div', {}, el('div', { class: 'hint' }, 'Host'), el('b', {}, i.host || '')),
-      el('div', {}, el('div', { class: 'hint' }, 'Version'), tagEl('exists', 'vCenter ' + (i.version || '?')), i.build ? ' build ' + i.build : ''),
-      el('div', {}, el('div', { class: 'hint' }, 'Source'), s.kind === 'live' ? 'Live connection' : s.kind === 'demo' ? 'Simulated (demo)' : 'Capture file')));
-    (i.warnings || []).forEach(w => body.append(el('div', { class: 'note warn' }, w)));
-    if (!S.demo) body.append(el('div', { class: 'row mt' }, el('button', { class: 'btn', onclick: () => act('d', () => api('/api/disconnect', { role })) }, 'Disconnect')));
-    return card;
+    wrap.append(el('div', { class: 'row', style: 'gap:14px;flex-wrap:wrap' },
+      el('div', {}, el('div', { class: 'hint' }, 'Version'), tagEl('exists', 'vCenter ' + (i.version || '?'))),
+      el('div', {}, el('div', { class: 'hint' }, 'Kind'), s.kind === 'live' ? 'Live' : s.kind === 'demo' ? 'Simulated (demo)' : 'Capture file')));
+    (i.warnings || []).forEach(w => wrap.append(el('div', { class: 'note warn', style: 'margin-top:6px;font-size:12px' }, w)));
+    if (!S.demo) wrap.append(el('div', { class: 'row mt' }, el('button', { class: 'btn sm', onclick: () => act('d', () => api('/api/disconnect', { role })) }, 'Disconnect')));
+    return wrap;
   }
-  if (isSrc) body.append(el('div', { class: 'tabs' },
+  if (isSrc) wrap.append(el('div', { class: 'tabs' },
     ['live', 'file'].map(m => el('button', { class: 'chip' + (ui.mode.source === m ? ' on' : ''), onclick: () => { ui.mode.source = m; render(); } },
       m === 'live' ? 'Connect to vCenter' : 'Load a capture file'))));
   if (isSrc && ui.mode.source === 'file') {
-    body.append(el('p', { class: 'hint' }, 'Use a .json file saved earlier with the Export button (handy when the two vCenters cannot be reached from the same place).'),
+    wrap.append(el('p', { class: 'hint' }, 'Load a .json file saved earlier with Export.'),
       el('input', { type: 'file', class: 'input', accept: '.json,application/json', 'aria-label': 'Capture file', onchange: async e => {
         const file = e.target.files[0]; if (!file) return;
         let inv; try { inv = JSON.parse(await file.text()); } catch { return toast('That file is not valid JSON.'); }
         act('load', () => api('/api/load-capture', { inventory: inv })); } }));
-    return card;
+    return wrap;
   }
   const inp = (k, lbl, type, ph) => [el('label', { for: role + k }, lbl),
     el('input', { id: role + k, class: 'input', type: type || 'text', value: f[k] ?? '', placeholder: ph || '', autocomplete: k === 'password' ? 'off' : 'on',
       oninput: e => { f[k] = e.target.value; } })];
-  body.append(...inp('host', 'vCenter address', 'text', 'vcenter.example.com'), ...inp('user', 'Username', 'text', 'administrator@vsphere.local'),
+  wrap.append(...inp('host', 'vCenter address', 'text', 'vcenter.example.com'), ...inp('user', 'Username', 'text', 'administrator@vsphere.local'),
     ...inp('password', 'Password', 'password'),
     el('label', { class: 'check' }, el('input', { type: 'checkbox', checked: !!f.insecure, onchange: e => { f.insecure = e.target.checked; } }),
-      el('span', {}, 'Accept self-signed certificate ', el('span', { class: 'faint' }, '(only if you trust this vCenter; the connection is still encrypted)'))),
-    el('div', { class: 'row mt' }, el('button', { class: 'btn primary', disabled: !!ui.busy, onclick: () => {
+      el('span', {}, 'Accept self-signed certificate')),
+    el('div', { class: 'row mt' }, el('button', { class: 'btn primary sm', disabled: !!ui.busy, onclick: () => {
       const body = { role, host: f.host, user: f.user, password: f.password, port: f.port, insecure: !!f.insecure };
       act('c-' + role, async () => { const r = await api('/api/connect', body); f.password = ''; return r; }); } },
       ui.busy === 'c-' + role ? [el('span', { class: 'spinner' }), ' Connecting…'] : 'Connect')),
-    el('p', { class: 'hint' }, 'Tip: use an account with only read access for the source, and a dedicated account with just the "Folder › Create folder" privilege for the target.'));
-  return card;
+    el('p', { class: 'hint' }, isSrc ? 'Tip: a read-only account is enough.' : 'Tip: needs the "Folder › Create folder" privilege.'));
+  return wrap;
 }
-function renderConnect(m) {
-  if (!S.demo) m.append(el('div', { class: 'card hero' },
+
+function captureBar() {
+  const s = S.source;
+  const wrap = el('div', { class: 'wcapture' });
+  wrap.append(el('div', { class: 'row', style: 'flex-wrap:wrap' },
+    s.kind !== 'file' && el('button', { class: 'btn sm primary', disabled: !!ui.busy,
+      onclick: () => act('cap', async () => { const r = await api('/api/capture', { role: 'source' }); await loadInv('source'); return r; }) },
+      ui.busy === 'cap' ? [el('span', { class: 'spinner' }), ' Capturing…'] : (s.captured ? 'Capture again' : 'Capture inventory')),
+    s.captured && el('a', { class: 'btn sm', href: '/api/export?role=source&format=json&t=' + TOKEN, download: true }, '⬇ .json'),
+    s.captured && el('a', { class: 'btn sm', href: '/api/export?role=source&format=csv&t=' + TOKEN, download: true }, '⬇ .csv')));
+  return wrap;
+}
+
+/* -- drag and drop: the drop target is always a whole datacenter group (same-named
+   datacenter on the target), never an arbitrary folder - the tool never relocates or
+   renames a folder, so "where it lands" is never actually a choice. */
+function startDrag(e, dc, path) {
+  ui.drag = { dc, path, rect: e.currentTarget.getBoundingClientRect() };
+  try { e.dataTransfer.setData('text/plain', dc + '::' + pstr(path)); } catch (_) { /* ignore */ }
+  e.dataTransfer.effectAllowed = 'copy';
+  const arrow = document.getElementById('route-arrow'); if (arrow) arrow.classList.add('active');
+  const hint = document.getElementById('drag-hint');
+  if (hint) { hint.hidden = false; hint.className = 'drag-hint'; hint.textContent = 'Dragging ' + (path.length ? pstr(path) : '(datacenter root)') + '…'; }
+}
+function endDrag() {
+  ui.drag = null;
+  document.querySelectorAll('.w-dcgroup.drop-ok, .w-dcgroup.drop-bad').forEach(g => g.classList.remove('drop-ok', 'drop-bad'));
+  const arrow = document.getElementById('route-arrow'); if (arrow) arrow.classList.remove('active');
+  const hint = document.getElementById('drag-hint'); if (hint) hint.hidden = true;
+}
+function updateDragHint(dcName, path, ok) {
+  const hint = document.getElementById('drag-hint'); if (!hint) return;
+  hint.hidden = false;
+  hint.className = 'drag-hint' + (ok ? '' : ' bad');
+  hint.textContent = ok ? ('→ ' + dcName + ' / ' + (path.length ? pstr(path) : '(datacenter root)'))
+                        : ('✕ only accepts folders from ' + dcName);
+}
+function wireDropZone(group, dcName) {
+  group.addEventListener('dragenter', e => {
+    if (!ui.drag) return;
+    if (ui.drag.dc === dcName) { e.preventDefault(); group.classList.add('drop-ok'); updateDragHint(dcName, ui.drag.path, true); }
+    else { group.classList.add('drop-bad'); updateDragHint(dcName, ui.drag.path, false); }
+  });
+  group.addEventListener('dragover', e => { if (ui.drag && ui.drag.dc === dcName) e.preventDefault(); });
+  group.addEventListener('dragleave', e => { if (!group.contains(e.relatedTarget)) group.classList.remove('drop-ok', 'drop-bad'); });
+  group.addEventListener('drop', e => {
+    e.preventDefault();
+    group.classList.remove('drop-ok', 'drop-bad');
+    if (ui.drag && ui.drag.dc === dcName) selectNode(ui.drag.dc, ui.drag.path, ui.drag.rect);
+  });
+}
+
+function sourceDcGroup(dc, q) {
+  const group = el('div', { class: 'w-dcgroup' });
+  const c = selCounts(dc.name);
+  group.append(el('div', { class: 'w-dchead' },
+    iconEl('dc', ICON_DC),
+    el('span', { class: 'dcname' }, dc.name),
+    c.folders ? el('span', { class: 'muted', style: 'font-size:11px' }, plural(c.folders, 'folder') + ' selected') : null,
+    el('span', { class: 'grow' }),
+    el('button', { class: 'btn xs', onclick: () => setAll(dc.name, true) }, 'All'),
+    el('button', { class: 'btn xs ghost', onclick: () => setAll(dc.name, false) }, 'None')));
+  const vmsBy = vmsByPath(dc);
+  const keep = keepSet(dc.folders, vmsBy, q);
+  const root = buildTree(dc.folders);
+  const treeBox = el('div', { class: 'w-dctree' });
+  const draw = (n, into, depth) => {
+    for (const k of sortedKids(n)) {
+      const p = pstr(k.path);
+      if (keep && !keep.has(p)) continue;
+      const vms = vmsBy.get(p) || [];
+      const cs = checkState(dc.name, k.path);
+      const hasKids = k.children.size > 0 || vms.length > 0;
+      const row = el('div', { class: 'w-row src' + (cs === 'on' ? ' on' : cs === 'mid' ? ' mid' : ''),
+        draggable: 'true', title: vms.length ? vms.map(v => v.name).join(', ') : '',
+        ondragstart: e => startDrag(e, dc.name, k.path), ondragend: endDrag },
+        el('span', { class: 'caret' }, hasKids ? '▸' : ''),
+        iconEl('folder', ICON_FOLDER),
+        el('span', { class: 'nm' }, k.name),
+        el('button', { class: 'w-add' + (cs === 'on' ? ' rm' : ''), title: cs === 'on' ? 'Remove from selection' : 'Add to selection',
+          onclick: e => { e.stopPropagation(); const r = e.currentTarget.closest('.w-row').getBoundingClientRect();
+            cs === 'on' ? deselectNode(dc.name, k.path) : selectNode(dc.name, k.path, r); } },
+          cs === 'on' ? '✕' : '+'));
+      if (hasKids) {
+        const nk = 'wsrc:' + dc.name + '\u0000' + p;
+        const openState = keep ? true : (nk in ui.open ? ui.open[nk] : depth < 2);
+        let last = openState;  // <details open> queues its own async toggle event for the state
+        // it was created with - ignore that echo, only react to a real state change
+        const d = el('details', { open: openState, ontoggle: e => { const now = e.target.open; if (now === last) return;
+          last = now; ui.open[nk] = now; if (now && !openState) render(); } },
+          el('summary', {}, row));
+        if (openState) { draw(k, d, depth + 1); vms.forEach(v => d.append(vmRowEl(v))); }  // lazy: skip building a closed subtree
+        into.append(d);
+      } else into.append(row);
+    }
+  };
+  draw(root, treeBox, 0);
+  (vmsBy.get('') || []).filter(v => !q || v.name.toLowerCase().includes(q.toLowerCase())).forEach(v => treeBox.append(vmRowEl(v)));  // VMs directly in the datacenter root (never draggable - this tool never touches VMs)
+  if (!treeBox.children.length) treeBox.append(el('p', { class: 'muted', style: 'padding:4px 8px;font-size:12px' }, q ? 'Nothing matches your search.' : 'No folders.'));
+  group.append(treeBox);
+  return group;
+}
+
+function targetDcGroup(name, tgtDc, previewDc, q) {
+  /* One merged tree: real target folders and "staged" (not-yet-real) ones side by side,
+     sorted together (buildTree/sortedKids don't care which is which - a staged
+     "Development" naturally lands right next to a real "development"). A staged row is
+     exactly where this folder would land, which is what the fly-animation flies to. */
+  const group = el('div', { class: 'w-dcgroup' });
+  const exists = !!tgtDc;
+  const dcOk = exists && previewDc && previewDc.status === 'ok';
+  const actionsByPath = new Map((dcOk ? S.preview.actions.filter(a => a.dc === name) : []).map(a => [pstr(a.path), a]));
+  const selectionSet = new Set((S.selection[name] || []).map(pstr));
+  const selectedCount = (S.selection[name] || []).length;
+  group.append(el('div', { class: 'w-dchead' },
+    iconEl('dc', ICON_DC),
+    el('span', { class: 'dcname' }, name),
+    exists ? null : el('span', { class: 'tag bad' }, 'not on target'),
+    el('span', { class: 'grow' }),
+    selectedCount ? el('span', { class: 'muted', style: 'font-size:11px' }, plural(selectedCount, 'folder') + ' selected') : null));
+  wireDropZone(group, name);
+  if (!exists) group.append(el('p', { class: 'muted', style: 'padding:6px 7px;font-size:12px' },
+    'This datacenter does not exist on the target. It is never created automatically - you can still drop folders here to stage them for once it does.'));
+
+  const tgtSet = exists ? new Set(tgtDc.folders.map(pstr)) : new Set();
+  const stagedPaths = dcOk ? [...actionsByPath.values()].map(a => a.path).filter(p => !tgtSet.has(pstr(p))) : (S.selection[name] || []);
+  const allPaths = (exists ? tgtDc.folders : []).concat(stagedPaths);
+  const vmsBy = exists ? vmsByPath(tgtDc) : new Map();
+  const keep = keepSet(allPaths, vmsBy, q);
+  const root = buildTree(allPaths);
+  const treeBox = el('div', { class: 'w-dctree' });
+  const draw = (n, into, depth) => {
+    for (const k of sortedKids(n)) {
+      const p = pstr(k.path);
+      if (keep && !keep.has(p)) continue;
+      const vms = vmsBy.get(p) || [];
+      const hasKids = k.children.size > 0 || vms.length > 0;
+      const action = actionsByPath.get(p);
+      let tagNode = null, extraTag = null, removeBtn = null, ghost = false;
+      if (action) {
+        ghost = action.status !== 'exists';
+        tagNode = tagEl(action.status);
+        if (action.origin === 'ancestor') extraTag = el('span', { class: 'tag', title: 'Pulled in automatically - it must exist before the selected folder below it can be created' }, 'needed parent');
+        else if (ghost) removeBtn = el('button', { class: 'w-remove', title: 'Remove from selection', onclick: e => { e.stopPropagation(); deselectNode(name, k.path); } }, '✕');
+      } else if (!exists && selectionSet.has(p)) {
+        ghost = true;
+        tagNode = tagEl('pending');
+        removeBtn = el('button', { class: 'w-remove', title: 'Remove from selection', onclick: e => { e.stopPropagation(); deselectNode(name, k.path); } }, '✕');
+      } else if (!exists) {
+        ghost = true;
+        extraTag = el('span', { class: 'tag', title: 'Needed so the selected folder below it can exist' }, 'needed parent');
+      }
+      const row = el('div', { class: 'w-row tgt' + (ghost ? ' ghost' : '') + (action && action.origin === 'ancestor' && ghost ? ' ancestor' : ''),
+        title: vms.length ? vms.map(v => v.name).join(', ') : '' },
+        el('span', { class: 'caret' }, hasKids ? '▸' : ''),
+        iconEl('folder', ICON_FOLDER),
+        el('span', { class: 'nm' }, k.name),
+        extraTag, el('span', { class: 'grow' }), tagNode, removeBtn);
+      row.dataset.key = name + '\u0000' + p;  // landing-row lookup for the fly animation - never built from folder-name text
+      if (action && action.reason) row.append(el('span', { class: 'why' }, action.reason));
+      if (hasKids) {
+        const nk = 'wtgt:' + name + '\u0000' + p;
+        const openState = keep ? true : (nk in ui.open ? ui.open[nk] : depth < 1);
+        let last = openState;
+        const d = el('details', { open: openState, ontoggle: e => { const now = e.target.open; if (now === last) return;
+          last = now; ui.open[nk] = now; if (now && !openState) render(); } },
+          el('summary', {}, row));
+        if (openState) { draw(k, d, depth + 1); vms.forEach(v => d.append(vmRowEl(v))); }
+        into.append(d);
+      } else into.append(row);
+    }
+  };
+  draw(root, treeBox, 0);
+  (vmsBy.get('') || []).filter(v => !q || v.name.toLowerCase().includes(q.toLowerCase())).forEach(v => treeBox.append(vmRowEl(v)));
+  if (!treeBox.children.length) treeBox.append(el('p', { class: 'muted', style: 'padding:4px 8px;font-size:12px' }, q ? 'Nothing matches your search.' : 'No folders yet.'));
+  group.append(treeBox);
+  return group;
+}
+
+function sourcePane() {
+  const pane = el('div', { class: 'wpane', 'data-role': 'source' });
+  pane.append(el('div', { class: 'wpane-h' }, el('span', { class: 'wpane-badge src' }, 'Source'),
+    el('b', {}, (S.source.info && S.source.info.host) || 'Not connected yet')));
+  pane.append(connectForm('source'));
+  if (!S.source.connected) return pane;
+  if (!S.source.captured) { pane.append(captureBar()); return pane; }
+  if (invCache === false) { pane.append(captureBar(), loadError('source')); return pane; }
+  if (invCache === null) { loadInv('source'); pane.append(captureBar(), el('p', { class: 'muted', style: 'padding:11px 13px' }, 'Loading…')); return pane; }
+  pane.append(captureBar());
+  const sum = S.source.captured;
+  const info = el('div', { class: 'wcapture' }, el('p', { class: 'muted', style: 'font-size:12px' },
+    plural(sum.datacenters, 'datacenter') + ' · ' + plural(sum.folders, 'folder') + ' · ' + plural(sum.vms, 'VM')),
+    searchBox(ui.srcQ, v => { ui.srcQ = v; render(); }, 'src'));
+  ((S.source.info && S.source.info.warnings) || []).forEach(w => info.append(el('div', { class: 'note warn', style: 'margin-top:6px;font-size:12px' }, w)));
+  pane.append(info);
+  const body = el('div', { class: 'wtree', 'data-scroll-key': 'src' });
+  invCache.datacenters.forEach(dc => body.append(sourceDcGroup(dc, ui.srcQ)));
+  pane.append(body);
+  return pane;
+}
+
+function targetPane() {
+  const pane = el('div', { class: 'wpane', 'data-role': 'target' });
+  pane.append(el('div', { class: 'wpane-h' }, el('span', { class: 'wpane-badge tgt' }, 'Target'),
+    el('b', {}, (S.target.info && S.target.info.host) || 'Not connected yet')));
+  pane.append(connectForm('target'));
+  if (!S.target.connected) return pane;
+  if (!invCache) { pane.append(el('p', { class: 'muted', style: 'padding:11px 13px' }, 'Capture the source first to see where things would land.')); return pane; }
+  if (!S.has_target_snapshot) {
+    pane.append(el('div', { class: 'wcapture' }, el('button', { class: 'btn sm primary', disabled: !!ui.busy,
+      onclick: () => act('snap', () => api('/api/snapshot-target', {})) },
+      ui.busy === 'snap' ? [el('span', { class: 'spinner' }), ' Reading…'] : 'Read target inventory')));
+    return pane;
+  }
+  if (tgtInv === false) { pane.append(loadError('target')); return pane; }
+  if (tgtInv === null) { loadInv('target'); pane.append(el('p', { class: 'muted', style: 'padding:11px 13px' }, 'Loading…')); return pane; }
+  const info = el('div', { class: 'wcapture' }, el('div', { class: 'row' },
+    el('span', { class: 'muted', style: 'font-size:12px' }, plural(tgtInv.datacenters.length, 'datacenter') + ' read on target'),
+    el('span', { class: 'grow' }),
+    el('button', { class: 'btn xs', disabled: !!ui.busy, onclick: () => { tgtInv = null; act('snap', () => api('/api/snapshot-target', {})); } }, '↻ Re-read')),
+    searchBox(ui.tgtQ, v => { ui.tgtQ = v; render(); }, 'tgt'));
+  pane.append(info);
+  const body = el('div', { class: 'wtree', 'data-scroll-key': 'tgt' });
+  const previewByName = new Map((S.preview ? S.preview.datacenters : []).map(d => [d.name, d]));
+  const tgtByName = new Map(tgtInv.datacenters.map(d => [d.name, d]));
+  invCache.datacenters.forEach(dc => body.append(targetDcGroup(dc.name, tgtByName.get(dc.name), previewByName.get(dc.name), ui.tgtQ)));
+  pane.append(body);
+  return pane;
+}
+
+function renderWorkspace(m) {
+  if (!S.demo && !S.source.connected && !S.target.connected) m.append(el('div', { class: 'card hero' },
     el('div', { class: 'card-h' }, el('h2', {}, 'Welcome to Folder Bridge')),
     el('div', { class: 'card-b' },
       el('p', {}, 'This tool reads the VM folder tree from one vCenter and recreates exactly the folders ',
-        el('b', {}, 'you choose'), ' on another — vCenter 8.0 or 9.0, in either direction. It shows you exactly what it will do before it does anything.'),
+        el('b', {}, 'you choose'), ' on another — vCenter 8.0 or 9.0, in either direction. Drag a folder from the source into its matching datacenter on the target to select it. Nothing is written until you review and confirm a plan.'),
       el('div', { class: 'row mt' }, el('button', { class: 'btn primary', onclick: () => act('demo', () => api('/api/demo', { enable: true })) }, '▶ Try demo mode'),
         el('span', { class: 'muted' }, 'No vCenter needed — two simulated environments with a guided walkthrough.')),
       el('div', { class: 'note info mt' }, el('b', {}, 'Safety promise:'), ' this tool only ever creates empty folders you selected (and, on Undo, removes folders ',
         'it created that are still empty). It never renames, moves or deletes anything else, and never touches VMs. Credentials stay in memory on this computer.'))));
-  m.append(el('div', { class: 'grid2', style: 'display:grid;grid-template-columns:1fr 1fr;gap:16px' }, endpointCard('source'), endpointCard('target')));
-  const ready = S.source.connected && S.target.connected;
-  m.append(el('div', { class: 'row end' }, ready ? tagEl('create', '✓ Both sides ready') : el('span', { class: 'muted' }, 'Connect both sides to continue'),
-    el('button', { class: 'btn primary', disabled: !ready, onclick: () => { view = 'capture'; render(); } }, 'Next: Capture →')));
-}
 
-/* ---------- capture ---------- */
-function kpisRow(sum) {
-  return el('div', { class: 'kpis' }, [['datacenters', 'datacenter'], ['folders', 'folder'], ['vms', 'VM']].map(([k, w]) =>
-    el('div', { class: 'kpi' }, el('div', { class: 'v' }, sum[k]), el('div', { class: 'l' }, k === 'vms' ? 'virtual machines' : w + 's'))));
-}
-let invCache = null;
-async function loadInv(role) { invCache = await api('/api/inventory?role=' + role); }
-
-function treeView(dcInv, opts) {
-  /* opts: onSelect(path), q, checkbox:{state(path),onToggle(path)}, keyPrefix.
-     For "which folder goes where" views see moveList() above - this one is plain browsing. */
-  const q = (opts.q || '').toLowerCase();
-  const vmsBy = new Map(); for (const v of dcInv.vms) { const k = pstr(v.path); (vmsBy.get(k) || vmsBy.set(k, []).get(k)).push(v); }
-  const paths = dcInv.folders;
-  let keep = null;
-  if (q) { keep = new Set();
-    for (const p of paths) { const hit = pstr(p).toLowerCase().includes(q) || (vmsBy.get(pstr(p)) || []).some(v => v.name.toLowerCase().includes(q));
-      if (hit) for (let i = 1; i <= p.length; i++) keep.add(pstr(p.slice(0, i))); } }
-  const root = buildTree(paths), box = el('div', { class: 'tree', role: 'tree' });
-  const draw = (n, into, depth) => {
-    for (const k of sortedKids(n)) {
-      if (keep && !keep.has(pstr(k.path))) continue;
-      const vc = (vmsBy.get(pstr(k.path)) || []).length;
-      const hasKids = [...k.children.keys()].length > 0;
-      const selected = ui.sel && pstr(ui.sel) === pstr(k.path);
-      const row = [el('span', { class: 'caret' }, hasKids ? '▸' : '')];
-      if (opts.checkbox) {
-        const cb = el('input', { type: 'checkbox', 'aria-label': 'Select ' + k.name,
-          onclick: e => { e.stopPropagation(); opts.checkbox.onToggle(k.path); } });
-        const cs = opts.checkbox.state(k.path);
-        cb.checked = cs !== 'off'; cb.indeterminate = cs === 'mid';
-        row.push(cb);
-      }
-      row.push(el('span', { class: 'nm', onclick: () => opts.onSelect && opts.onSelect(k.path) }, '📁 ' + k.name));
-      if (vc) row.push(el('span', { class: 'cnt' }, plural(vc, 'VM')));
-      const cls = 'tnode' + (selected ? ' sel' : '');
-      const line = el('div', { class: cls }, row);
-      if (hasKids) {
-        const nk = (opts.keyPrefix || '') + '\u0000' + pstr(k.path);
-        const openState = q ? true : (nk in ui.open ? ui.open[nk] : depth < 2);
-        const d = el('details', { open: openState, ontoggle: e => { ui.open[nk] = e.target.open; } }, el('summary', {}, line));
-        draw(k, d, depth + 1); into.append(d);
-      } else into.append(line);
-    }
-  };
-  draw(root, box, 0);
-  const rootVms = vmsBy.get('') || [];
-  if (rootVms.length && !q) box.prepend(el('div', { class: 'tnode', style: 'margin-left:0', onclick: () => opts.onSelect && opts.onSelect([]) },
-    el('span', { class: 'nm' }, '🗂 (datacenter root)'), el('span', { class: 'cnt' }, plural(rootVms.length, 'VM'))));
-  if (!box.children.length) box.append(el('p', { class: 'muted', style: 'padding:8px' }, q ? 'Nothing matches your search.' : 'No folders.'));
-  return box;
-}
-function vmPanel(dcInv) {
-  const here = ui.sel ? dcInv.vms.filter(v => pstr(v.path) === pstr(ui.sel)) : [];
-  const head = el('h3', {}, ui.sel ? (ui.sel.length ? pstr(ui.sel) : '(datacenter root)') : 'Select a folder');
-  if (!ui.sel) return el('div', {}, head, el('p', { class: 'muted' }, 'Click a folder on the left to see the virtual machines inside it.'));
-  if (!here.length) return el('div', {}, head, el('p', { class: 'muted' }, 'No VMs directly in this folder.'));
-  return el('div', {}, head, el('div', { class: 'table-wrap' }, el('table', { class: 't' }, el('thead', {}, el('tr', {}, ['Name', 'Power', 'Guest OS'].map(h => el('th', {}, h)))),
-    el('tbody', {}, here.map(v => el('tr', {}, el('td', {}, v.name + (v.template ? ' (template)' : '')), el('td', {}, (v.power || '').replace('powered', '')), el('td', {}, v.guest || '')))))));
-}
-function dcTabs(inv, rerender) {
-  if (!ui.dc || !inv.datacenters.some(d => d.name === ui.dc)) ui.dc = inv.datacenters[0] && inv.datacenters[0].name;
-  return el('div', { class: 'tabs' }, inv.datacenters.map(d => el('button', { class: 'chip' + (d.name === ui.dc ? ' on' : ''),
-    onclick: () => { ui.dc = d.name; ui.sel = null; rerender(); } }, '🏢 ' + d.name)));
-}
-function searchBox(value, onInput) {
-  return el('input', { type: 'search', class: 'input', placeholder: 'Search folders or VMs…', 'aria-label': 'Search', value,
-    oninput: e => { const c = e.target.selectionStart; onInput(e.target.value); const n = document.querySelector('input[type=search]'); if (n) { n.focus(); n.setSelectionRange(c, c); } } });
-}
-function renderCapture(m) {
-  const s = S.source;
-  m.append(routeBanner({}));
-  m.append(el('div', { class: 'card' }, el('div', { class: 'card-h' }, el('h2', {}, 'Capture the source inventory')),
-    el('div', { class: 'card-b' },
-      el('p', {}, 'Reads every datacenter’s VM folders and VMs from ', el('b', {}, s.info.host), '. This is ', el('b', {}, 'read-only'), ' — nothing is changed.'),
-      el('div', { class: 'row mt' },
-        s.kind !== 'file' && el('button', { class: 'btn primary', disabled: !!ui.busy, onclick: () => act('cap', async () => { const r = await api('/api/capture', { role: 'source' }); await loadInv('source'); return r; }) },
-          ui.busy === 'cap' ? [el('span', { class: 'spinner' }), ' Capturing…'] : (s.captured ? 'Capture again' : 'Capture inventory')),
-        s.captured && [el('a', { class: 'btn', href: '/api/export?role=source&format=json&t=' + TOKEN, download: true }, '⬇ Save capture (.json)'),
-          el('a', { class: 'btn', href: '/api/export?role=source&format=csv&t=' + TOKEN, download: true }, '⬇ Spreadsheet (.csv)')]))));
-  if (s.captured) {
-    if (!invCache) { loadInv('source').then(render); return; }
-    const card = el('div', { class: 'card' }, el('div', { class: 'card-h' }, el('h3', {}, 'What was found')), el('div', { class: 'card-b' }, kpisRow(s.captured)));
-    const body = card.lastChild;
-    ((s.info && s.info.warnings) || []).forEach(w => body.append(el('div', { class: 'note warn' }, w)));
-    body.append(dcTabs(invCache, render), searchBox(ui.q, v => { ui.q = v; render(); }));
-    const dc = invCache.datacenters.find(d => d.name === ui.dc);
-    if (dc) body.append(el('div', { class: 'tree-wrap mt' },
-      treeView(dc, { q: ui.q, onSelect: p => { ui.sel = p; render(); }, keyPrefix: 'cap:' + dc.name }), vmPanel(dc)));
-    m.append(card);
-  }
-  m.append(el('div', { class: 'row end' }, el('button', { class: 'btn', onclick: () => { view = 'connect'; render(); } }, '← Back'),
-    el('button', { class: 'btn primary', disabled: !s.captured, onclick: () => act('snap', async () => {
-      const r = await api('/api/snapshot-target', {}); view = 'select'; return r; }) }, 'Next: Select folders →')));
-}
-
-/* ---------- select ---------- */
-function renderSelect(m) {
   const total = S.selection_total;
-  m.append(routeBanner({ dcMap: dcMapFrom(S.preview), label: total ? plural(total, 'folder') + ' selected' : '' }));
-  const card = el('div', { class: 'card' },
-    el('div', { class: 'card-h' }, el('h2', {}, 'Choose what to replicate'), el('span', { class: 'muted' }, 'Nothing copies unless you pick it.')),
-    el('div', { class: 'card-b' },
-      el('p', {}, 'Check the folders you want recreated on ', el('b', {}, S.target.info.host), '. Checking a folder includes everything inside it; ',
-        'its parent folders are pulled in automatically so it can actually be created — those show as italic, "required parent" below.')));
-  const body = card.lastChild;
-  if (!invCache) { loadInv('source').then(render); body.append(el('p', { class: 'muted' }, 'Loading…')); m.append(card); return; }
-  body.append(dcTabs(invCache, render));
-  const dc = invCache.datacenters.find(d => d.name === ui.dc);
-  if (dc) {
-    const c = selCounts(dc.name);
-    body.append(el('div', { class: 'row', style: 'margin:4px 0 10px' },
-      c.folders ? tagEl('create', plural(c.folders, 'folder') + ' selected · ' + plural(c.vms, 'VM')) : el('span', { class: 'muted' }, 'Nothing selected in this datacenter'),
-      el('span', { class: 'grow' }),
-      el('button', { class: 'btn sm', onclick: () => setAll(dc.name, true) }, 'Select all'),
-      el('button', { class: 'btn sm ghost', onclick: () => setAll(dc.name, false) }, 'Clear')),
-      searchBox(ui.q, v => { ui.q = v; render(); }),
-      el('div', { class: 'tree-wrap mt' },
-        treeView(dc, { q: ui.q, onSelect: p => { ui.sel = p; render(); }, keyPrefix: 'sel:' + dc.name,
-          checkbox: { state: p => checkState(dc.name, p), onToggle: p => toggleNode(dc.name, p) } }),
-        vmPanel(dc)));
-  }
-  m.append(card);
+  const banner = routeBanner({ dcMap: dcMapFrom(S.preview), label: total ? plural(total, 'folder') + ' selected' : '' });
+  const arrow = banner.querySelector('.route-arrow');
+  if (arrow) { arrow.id = 'route-arrow'; arrow.append(el('small', { id: 'drag-hint', class: 'drag-hint', hidden: true })); }
+  m.append(banner);
 
-  const pv = S.preview;
-  const prevCard = el('div', { class: 'card' },
-    el('div', { class: 'card-h' }, el('h3', {}, 'Live preview — what would land on the target'),
-      el('span', { class: 'tools' }, el('button', { class: 'btn sm', disabled: !!ui.busy,
-        onclick: () => act('snap', () => api('/api/snapshot-target', {})) },
-        S.has_target_snapshot ? '↻ Re-read target' : 'Read target now'))));
-  const pbody = el('div', { class: 'card-b' });
-  prevCard.append(pbody);
-  if (!S.has_target_snapshot) {
-    pbody.append(el('p', { class: 'muted' }, ui.busy === 'snap' ? 'Reading the target…' : 'Reads the target once (never per click) so you can see, live, exactly which of your selected folders already exist there.'));
-  } else if (!pv || !total) {
-    pbody.append(el('p', { class: 'muted' }, 'Check a folder above to see, datacenter by datacenter, exactly which folders would be created on the target.'));
-  } else {
-    pbody.append(moveList(pv, {}));
-  }
-  m.append(prevCard);
+  m.append(el('div', { class: 'workspace' }, sourcePane(), targetPane()));
 
-  m.append(el('div', { class: 'row end' }, el('button', { class: 'btn', onclick: () => { view = 'capture'; render(); } }, '← Back'),
-    total ? el('button', { class: 'btn primary', disabled: !!ui.busy, onclick: () => act('plan', async () => { const r = await api('/api/plan', {}); view = 'plan'; return r; }) },
-      'Next: Build plan (' + plural(total, 'folder') + ') →')
-      : el('span', { class: 'muted' }, 'Select at least one folder to continue')));
+  const canPlan = reach('plan');
+  m.append(el('div', { class: 'row end wbar' },
+    total ? el('button', { class: 'btn ghost', onclick: () => pushSelection({}) }, 'Clear selection') : null,
+    el('button', { class: 'btn primary', disabled: !canPlan || !!ui.busy, onclick: () => act('plan', async () => { const r = await api('/api/plan', {}); view = 'plan'; return r; }) },
+      'Review plan' + (total ? ' (' + plural(total, 'folder') + ')' : '') + ' →'),
+    !canPlan ? el('span', { class: 'muted' },
+      !total ? 'Drag a folder from the source into the target to choose what to replicate'
+        : !(S.source.connected && S.target.connected) ? 'Connect both sides to continue'
+        : !S.source.captured ? 'Capture the source to continue' : 'Select at least one folder to continue') : null));
 }
 
 /* ---------- plan ---------- */
@@ -447,8 +604,8 @@ function renderPlan(m) {
   if (p.nothing_selected) {
     m.append(el('div', { class: 'card' }, el('div', { class: 'card-b' },
       el('div', { class: 'callout warn' }, el('div', { class: 'ic' }, '!'),
-        el('div', {}, el('h3', {}, 'Nothing selected'), el('p', {}, 'Go back to Select and choose at least one folder.'))))));
-    m.append(el('div', { class: 'row end' }, el('button', { class: 'btn primary', onclick: () => { view = 'select'; render(); } }, '← Back to Select')));
+        el('div', {}, el('h3', {}, 'Nothing selected'), el('p', {}, 'Go back to the workspace and choose at least one folder.'))))));
+    m.append(el('div', { class: 'row end' }, el('button', { class: 'btn primary', onclick: () => { view = 'workspace'; render(); } }, '← Back to workspace')));
     return;
   }
   const c = p.summary;
@@ -469,9 +626,9 @@ function renderPlan(m) {
   const filt = [['all', 'Everything'], ['create', 'To create'], ['exists', 'Existing'], ['issues', 'Problems']];
   body.append(el('div', { class: 'tabs' }, filt.map(([k, l]) => el('button', { class: 'chip' + (ui.filter === k ? ' on' : ''), onclick: () => { ui.filter = k; render(); } }, l))));
   const filter = ui.filter === 'all' ? null : ui.filter === 'issues' ? st => ['conflict', 'blocked'].includes(st) : st => st === ui.filter;
-  body.append(moveList(p, { filter, showExtras: true }));
+  body.append(moveList(p, { filter, showExtras: true, scrollKey: 'plan' }));
   m.append(card);
-  m.append(el('div', { class: 'row end' }, el('button', { class: 'btn', onclick: () => { view = 'select'; render(); } }, '← Back to Select'),
+  m.append(el('div', { class: 'row end' }, el('button', { class: 'btn', onclick: () => { view = 'workspace'; render(); } }, '← Back to workspace'),
     el('button', { class: 'btn', onclick: () => act('plan', () => api('/api/plan', {})) }, '↻ Rebuild plan'),
     el('button', { class: 'btn primary', onclick: () => { view = 'apply'; render(); } }, 'Next: Replicate →')));
 }
@@ -529,28 +686,18 @@ function renderApply(m) {
 
 /* ---------- demo coach ---------- */
 const COACH = {
-  connect: ['Welcome to demo mode 👋', [
-    'Both vCenters here are <b>simulated in memory</b>. The left one pretends to be <b>vCenter 8.0</b> (source) and the right one <b>vCenter 9.0</b> (target). No network traffic, nothing real is touched.',
-    'In real use you would type an address, username and password into these two cards. Credentials are kept in memory only.',
-    'The simulated source has 3 datacenters, 25+ folders and 20 VMs. The target is half-built on purpose, so you will see every kind of result.'],
-    'Click <b>Next: Capture</b> to continue.'],
-  capture: ['Step 1: capture (read-only)', [
-    'Press <b>Capture inventory</b>. The tool lists every datacenter, every VM folder and every VM — it only <i>reads</i>.',
-    'Click folders to see the VMs inside. Try the search box (e.g. <code>sql</code>).',
-    '<b>Save capture</b> writes a .json file you can keep as documentation, or load later on another machine. The .csv opens in Excel.'],
-    'When it looks right, click <b>Next: Select folders</b>.'],
-  select: ['Step 2: choose what to replicate', [
-    'Nothing is selected by default — copying the whole tree unconditionally is gone. Check exactly the folders you want.',
-    'Checking a folder also includes everything inside it. Its parents are pulled in automatically (shown in italics on the plan) because they must exist first — you did not choose them, the tool needs them.',
-    'Try selecting just <code>Production/Database/Oracle</code> in DC-East and watch the plan shrink to only that branch plus its two parents.'],
-    'Pick at least one folder, then click <b>Next: Build plan</b>.'],
-  plan: ['Step 3: the plan (still read-only)', [
+  workspace: ['Welcome to demo mode', [
+    'Both vCenters are <b>simulated in memory</b> — <b>vCenter 8.0</b> (source, left) and <b>vCenter 9.0</b> (target, right). No network traffic, nothing real is touched.',
+    'Capture the source (read-only — it only reads folders and VMs). Then drag a folder from the left onto its matching datacenter on the right to select it; dropping it pulls in everything inside it too. The + button on a row does the same thing without dragging.',
+    'The target pane shows exactly what is already there, plus what would be newly created once you drop something. The target is only read once per "Read target"/"Re-read" click, never on every drag.'],
+    'Pick at least one folder, then click <b>Review plan</b>.'],
+  plan: ['Step 2: the plan (still read-only)', [
     'The tool re-reads the target and compares <i>only the folders you selected</i>. Each one gets a label:',
     '<b>will be created</b> – missing on target.<br><b>already exists</b> – nothing to do.<br><b>conflict</b> – e.g. target has <code>development</code> but source has <code>Development</code>. Skipped, never renamed.<br><b>blocked</b> – inside a conflict, so skipped too.',
     '<b>datacenter missing</b> – a selected datacenter is not on the target at all. The tool never creates datacenters.',
     '<b>only on target</b> – anything in scope but outside your selection, left completely alone.'],
     'Use the filter tabs, then continue to <b>Replicate</b>.'],
-  apply: ['Step 4: replicate (the only step that writes)', [
+  apply: ['Step 3: replicate (the only step that writes)', [
     'Do the <b>Dry run</b> first — it lists exactly what would happen and changes nothing.',
     'Then type <code>REPLICATE</code> and press <b>Create folders</b>. Watch the progress bar and log.',
     'Afterwards go back to <b>Review plan</b>: your selected folders should now say "already exists" (conflicts remain — they need a human decision).',
@@ -561,29 +708,65 @@ function renderCoach() {
   const c = document.getElementById('coach');
   c.hidden = !S.demo;
   if (!S.demo) return;
-  const [title, paras, next] = COACH[view] || COACH.connect;
+  const [title, paras, next] = COACH[view] || COACH.workspace;
   const card = el('div', { class: 'card coach-card' }, el('div', { class: 'card-h' }, el('h3', {}, '🎓 ' + title)), el('div', { class: 'card-b' }));
   const body = card.lastChild;
   const html = (tag, h) => { const e = el(tag); e.innerHTML = h; return e; };  // static strings written above only
   paras.forEach(h => body.append(html('p', h)));
   body.append(html('div', '<b>Next:</b> ' + next));
   body.lastChild.className = 'peek';
-  body.append(el('div', { class: 'row mt' }, el('button', { class: 'btn sm', onclick: () => { invCache = null; ui.sel = null; act('demo', () => api('/api/demo', { enable: true })).then(() => { view = 'connect'; render(); }); } }, '↺ Reset demo'),
-    el('button', { class: 'btn sm ghost', onclick: () => { invCache = null; act('demo', () => api('/api/demo', { enable: false })).then(() => { view = 'connect'; render(); }); } }, 'Exit demo')));
+  body.append(el('div', { class: 'row mt' }, el('button', { class: 'btn sm', onclick: () => { invCache = null; tgtInv = null; act('demo', () => api('/api/demo', { enable: true })).then(() => { view = 'workspace'; render(); }); } }, '↺ Reset demo'),
+    S.demo_locked
+      ? el('span', { class: 'small muted', title: 'This server was started for LAN demo viewing, so leaving demo mode (which would let someone type in a real vCenter password) is turned off here.' }, 'Exit demo (disabled on this network-shared server)')
+      : el('button', { class: 'btn sm ghost', onclick: () => { invCache = null; tgtInv = null; act('demo', () => api('/api/demo', { enable: false })).then(() => { view = 'workspace'; render(); }); } }, 'Exit demo')));
   c.replaceChildren(card);
 }
 
 /* ---------- main ---------- */
+/* "Where did it land" flight: selectNode() stashes ui.fly = {key, fromRect, name, t} and
+   this runs after every render until it finds that row (the render right after a drop/+
+   click still shows the old selection - the one after the server round-trip has it) or
+   two seconds pass. Reduced-motion/motion-off skips the flight itself but keeps the pulse,
+   so the "it landed here" signal survives even with the travelling ghost turned off. */
+function runFly() {
+  if (!ui.fly) return;
+  const fly = ui.fly;
+  const row = [...document.querySelectorAll('.wpane[data-role="target"] .w-row.tgt')].find(r => r.dataset.key === fly.key);
+  if (!row) { if (Date.now() - fly.t > 2000) ui.fly = null; return; }
+  ui.fly = null;
+  const wtree = row.closest('.wtree');
+  if (wtree) { const r = row.getBoundingClientRect(), w = wtree.getBoundingClientRect();
+    if (r.top < w.top || r.bottom > w.bottom) wtree.scrollTop += (r.top - w.top) - w.height / 2 + r.height / 2; }
+  requestAnimationFrame(() => {
+    const toRect = row.getBoundingClientRect();
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches || document.body.dataset.motion === 'off';
+    if (!reduced) {
+      const speed = parseFloat(getComputedStyle(document.body).getPropertyValue('--motion-speed')) || 1;
+      const ghost = el('div', { class: 'fly-ghost' }, iconEl('folder', ICON_FOLDER), el('span', {}, fly.name));
+      ghost.style.cssText = 'left:' + fly.fromRect.left + 'px;top:' + fly.fromRect.top + 'px;width:' + fly.fromRect.width + 'px;height:' + fly.fromRect.height + 'px;';
+      document.body.append(ghost);
+      requestAnimationFrame(() => {
+        ghost.style.transform = 'translate(' + (toRect.left - fly.fromRect.left) + 'px,' + (toRect.top - fly.fromRect.top) + 'px)';
+        ghost.style.opacity = '0';
+      });
+      setTimeout(() => ghost.remove(), 480 * speed);
+    }
+    row.classList.add('just-landed');
+    setTimeout(() => row.classList.remove('just-landed'), 1200);
+  });
+}
 function render() {
   if (!S) return;
-  if (!reach(view)) view = 'connect';
+  if (!reach(view)) view = 'workspace';
   if (!S.source.captured) invCache = null;
+  if (!S.target.connected) tgtInv = null;
   renderNav(); renderTopbar(); renderCoach(); renderSideFoot();
   const m = document.getElementById('view');
-  const prevTree = m.querySelector('.tree'), prevScroll = prevTree ? prevTree.scrollTop : 0;
+  const scrolls = {};
+  m.querySelectorAll('[data-scroll-key]').forEach(n => { scrolls[n.dataset.scrollKey] = n.scrollTop; });
   m.replaceChildren();
-  ({ connect: renderConnect, capture: renderCapture, select: renderSelect, plan: renderPlan, apply: renderApply })[view](m);
-  const newTree = m.querySelector('.tree');
-  if (newTree) newTree.scrollTop = prevScroll;
+  ({ workspace: renderWorkspace, plan: renderPlan, apply: renderApply })[view](m);
+  m.querySelectorAll('[data-scroll-key]').forEach(n => { if (n.dataset.scrollKey in scrolls) n.scrollTop = scrolls[n.dataset.scrollKey]; });
+  runFly();
 }
 refresh().catch(e => { document.getElementById('view').textContent = 'Cannot reach the app: ' + e.message + '. Open the exact link printed in the terminal.'; });

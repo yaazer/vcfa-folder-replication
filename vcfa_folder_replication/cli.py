@@ -180,7 +180,7 @@ def cmd_rollback(a):
 
 def cmd_gui(a):
     from .server import serve
-    serve(port=a.port, demo=a.demo, open_browser=not a.no_browser)
+    serve(port=a.port, demo=a.demo, open_browser=not a.no_browser, host=a.host)
 
 
 def main(argv=None):
@@ -192,6 +192,9 @@ def main(argv=None):
     g.add_argument("--demo", action="store_true", help="start in demo mode (no vCenter needed)")
     g.add_argument("--port", type=int, default=0)
     g.add_argument("--no-browser", action="store_true", help="print the link instead of opening a browser")
+    g.add_argument("--host", default="127.0.0.1",
+                   help="bind address; use 0.0.0.0 to allow other machines on your network to "
+                        "view it (plain HTTP, --demo only, default: 127.0.0.1 = this machine only)")
     g.set_defaults(fn=cmd_gui)
 
     c = sub.add_parser("capture", help="read-only: save a vCenter's VM folders and VMs to a file (.json or .csv)")

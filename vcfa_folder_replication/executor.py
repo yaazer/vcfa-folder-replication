@@ -88,6 +88,12 @@ def execute(plan, backend, dry_run=True, progress=None, should_stop=lambda: Fals
 
 def rollback(run_log, backend, progress=None):
     """Delete the folders a previous run created - but only those, and only if still empty."""
+    want_host = (run_log.get("target") or {}).get("host")
+    have_host = backend.info().get("host")
+    if want_host and have_host and want_host.lower() != have_host.lower():  # DNS names are case-insensitive
+        raise BackendError(
+            "This audit log was made against %s, but the target connected now is %s. Reconnect to %s "
+            "and retry, or this run's folders will not be found to undo." % (want_host, have_host, want_host))
     created = [e for e in run_log.get("entries", []) if e.get("result") == "created"]
     created.sort(key=lambda e: -len(e["path"]))  # children first
     out = {"kind": "rollback", "started": now_iso(), "entries": [], "ok": True}

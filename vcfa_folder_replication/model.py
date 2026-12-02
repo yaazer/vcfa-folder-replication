@@ -61,6 +61,8 @@ def validate_inventory(inv):
         raise InventoryError("Not a capture file produced by this tool (bad or missing schema).")
     if not isinstance(inv.get("vcenter"), dict) or not isinstance(inv.get("datacenters"), list):
         raise InventoryError("Capture file is missing 'vcenter' or 'datacenters'.")
+    if not isinstance(inv.get("captured_at"), str) or not inv["captured_at"]:
+        raise InventoryError("Capture file is missing 'captured_at'.")
 
     def ok_path(p):
         return isinstance(p, list) and all(isinstance(s, str) and s for s in p)
@@ -77,11 +79,23 @@ def validate_inventory(inv):
         if not isinstance(dc.get("vms", []), list):
             raise InventoryError("Datacenter %s has a malformed VM list." % dc["name"])
         for vm in dc.get("vms", []):
-            if not isinstance(vm, dict) or not ok_path(vm.get("path")) and vm.get("path") != []:
+            if not isinstance(vm, dict) or not (ok_path(vm.get("path")) or vm.get("path") == []):
                 raise InventoryError("Datacenter %s has a malformed VM entry." % dc["name"])
+            if not isinstance(vm.get("name"), str) or not vm["name"]:
+                raise InventoryError("Datacenter %s has a VM with no name." % dc["name"])
         dc.setdefault("folders", [])
         dc.setdefault("vms", [])
     return inv
+
+
+def _csv_safe(s):
+    """Neutralise spreadsheet formula injection: a vCenter object name an attacker
+    controls (folder, VM or datacenter name) could start with =, +, -, @, tab or CR,
+    which Excel/Sheets may interpret as a formula when the cell is opened. Prefixing
+    with a quote forces it to be read back as plain text, same as Excel's own
+    'reset formula' mitigation for untrusted CSV data."""
+    s = str(s)
+    return "'" + s if s and s[0] in ("=", "+", "-", "@", "\t", "\r") else s
 
 
 def to_csv(inv):
@@ -90,8 +104,9 @@ def to_csv(inv):
     w.writerow(["datacenter", "type", "path", "name", "power_state", "guest_os", "uuid", "template"])
     for dc in inv["datacenters"]:
         for p in sorted(dc["folders"], key=lambda x: [s.lower() for s in x]):
-            w.writerow([dc["name"], "folder", path_str(p), p[-1], "", "", "", ""])
+            w.writerow([_csv_safe(dc["name"]), "folder", _csv_safe(path_str(p)), _csv_safe(p[-1]), "", "", "", ""])
         for vm in sorted(dc["vms"], key=lambda v: (path_str(v["path"]).lower(), v["name"].lower())):
-            w.writerow([dc["name"], "vm", path_str(vm["path"]), vm["name"], vm.get("power", ""),
-                        vm.get("guest", ""), vm.get("uuid", ""), "yes" if vm.get("template") else ""])
+            w.writerow([_csv_safe(dc["name"]), "vm", _csv_safe(path_str(vm["path"])), _csv_safe(vm["name"]),
+                        vm.get("power", ""), _csv_safe(vm.get("guest", "")), vm.get("uuid", ""),
+                        "yes" if vm.get("template") else ""])
     return out.getvalue()

@@ -1,16 +1,23 @@
 """Local GUI server. Standard library only.
 
 Security model (it handles vCenter credentials, so it is deliberately strict):
-  * binds to 127.0.0.1 only - never reachable from the network
+  * binds to 127.0.0.1 by default - never reachable from the network unless the
+    caller explicitly opts in with a non-loopback --host (see cmd_gui in cli.py)
   * every API call needs a random per-run token (given in the URL we open)
-  * the Host header must be localhost (blocks DNS-rebinding)
+  * the Host header must match localhost or the server's own bind address/hostname
+    (blocks DNS-rebinding); when bound to a LAN address this is plain HTTP, so the
+    token (and, outside demo mode, vCenter passwords typed into the Connect form)
+    cross the network unencrypted - only meant for a trusted LAN, never the internet
   * passwords live in memory only, are never logged and never written to disk
 """
 
 import html
+import ipaddress
 import json
 import os
+import re
 import secrets
+import socket
 import sys
 import threading
 import webbrowser
@@ -85,6 +92,7 @@ class AppState:
     def __init__(self):
         self.lock = threading.RLock()
         self.demo = False
+        self.demo_locked = False  # set by make_server() when bound non-loopback - see stop_demo()
         self.prefs = load_prefs()  # appearance only; survives demo toggles and reset()
         self.reset()
 
@@ -120,7 +128,8 @@ class AppState:
                 preview = build_plan(self.side["source"]["inventory"], self.target_snapshot, selection=self.selection)
             except SelectionError:
                 preview = None  # a capture/selection race between requests; the next refresh recovers
-        return {"version": __version__, "demo": self.demo, "prefs": self.prefs, "source": side(self.side["source"]),
+        return {"version": __version__, "demo": self.demo, "demo_locked": self.demo_locked,
+                "prefs": self.prefs, "source": side(self.side["source"]),
                 "target": side(self.side["target"]), "plan": self.plan, "preview": preview,
                 "has_target_snapshot": self.target_snapshot is not None,
                 "selection": self.selection, "selection_total": sum(len(v) for v in self.selection.values()),
@@ -130,6 +139,15 @@ class AppState:
                                  and self.last_run.get("counts", {}).get("created"))}
 
     # -- actions ---------------------------------------------------------------
+    def _require_idle(self):
+        """Call with self.lock held. A background apply/undo thread uses the target
+        backend object outside the lock (see start_job), so swapping or closing it out
+        from under a running job - via connect/disconnect/demo toggle - could hand the
+        job a disconnected session mid-write, or point a later Undo at the wrong
+        vCenter entirely. Refuse the switch instead of racing it."""
+        if self.job and self.job["state"] == "running":
+            raise ApiError("Another operation is still running.", 409)
+
     def _set(self, role, backend, kind):
         s = self.side[role]
         if s["backend"]:
@@ -140,6 +158,7 @@ class AppState:
             self.selection, self.selection_pruned = {}, 0  # a new source backend invalidates any prior selection
         else:
             self.target_snapshot = None  # a new target backend invalidates the cached preview snapshot
+            self.last_run = None  # and any cached "what Undo would remove" - it described the OLD target
 
     def _prune_selection(self, inv):
         """Keep only selected paths that still exist in a freshly (re)captured source
@@ -155,6 +174,7 @@ class AppState:
 
     def start_demo(self):
         with self.lock:
+            self._require_idle()
             self.close()
             self.reset()
             self.demo = True
@@ -163,6 +183,11 @@ class AppState:
 
     def stop_demo(self):
         with self.lock:
+            self._require_idle()
+            if self.demo_locked:
+                raise ApiError("This server was started with --host for LAN demo viewing. Leaving demo "
+                               "mode is disabled here, since a real vCenter connection would send its "
+                               "password across the network unencrypted.", 403)
             self.close()
             self.demo = False
             self.reset()
@@ -174,17 +199,26 @@ class AppState:
         host, user, pw = (b.get("host") or "").strip(), (b.get("user") or "").strip(), b.get("password") or ""
         if not host or not user or not pw:
             raise ApiError("Host, username and password are all required.")
+        if re.search(r"[\x00-\x1f\x7f]", host) or re.search(r"[\x00-\x1f\x7f]", user):
+            raise ApiError("Host and username must not contain control characters.")
+        with self.lock:
+            self._require_idle()
         port = int(b.get("port") or 443)
         backend = VCenterBackend(host, user, pw, port=port, insecure=bool(b.get("insecure")))
         with self.lock:
-            other = self.side["target" if role == "source" else "source"]
-            if other["info"] and other["info"].get("host") == backend.info()["host"] and other["kind"] == "live":
+            try:
+                self._require_idle()
+                other = self.side["target" if role == "source" else "source"]
+                if other["info"] and other["info"].get("host") == backend.info()["host"] and other["kind"] == "live":
+                    raise ApiError("Source and target are the same vCenter. Pick two different ones.")
+                self._set(role, backend, "live")
+            except Exception:
                 backend.close()
-                raise ApiError("Source and target are the same vCenter. Pick two different ones.")
-            self._set(role, backend, "live")
+                raise
 
     def disconnect(self, role):
         with self.lock:
+            self._require_idle()
             self._set(role, None, None)
 
     def capture(self, role):
@@ -309,6 +343,9 @@ class AppState:
                 with self.lock:  # refresh the plan first, so "done" always comes with the new truth
                     try:
                         self.make_plan()
+                        # make_plan() just re-captured the target live - reuse that same capture as the
+                        # workspace's read-only reference tree, so it and the plan/preview never disagree
+                        self.target_snapshot = self.side["target"]["inventory"]
                     except Exception:
                         pass
                 job["result"] = res
@@ -319,9 +356,30 @@ class AppState:
         threading.Thread(target=run, daemon=True).start()
 
 
-def make_server(state, token, port=0):
+def make_server(state, token, port=0, host="127.0.0.1"):
+    if host != "127.0.0.1":
+        # Belt-and-braces: serve()'s own --host/--demo check only runs once at startup, but
+        # the token holder can call POST /api/demo {"enable": false} at any time afterwards.
+        # Locking it here, at the one place a non-loopback bind is actually created, closes
+        # that regardless of which caller stood the server up (serve(), a test, embedding).
+        state.demo_locked = True
+    # Host headers the server accepts, beyond "localhost" and "127.0.0.1": when bound
+    # non-loopback, a legitimate remote browser sends Host: <our LAN IP or hostname>.
+    # DNS-rebinding needs an attacker-controlled *hostname* to point at us, so IP
+    # literals are always safe to accept here, and our own hostname/FQDN is too.
+    extra_hosts = set()
+    if host not in ("127.0.0.1", "0.0.0.0"):
+        extra_hosts.add(host)
+    if host != "127.0.0.1":
+        try:
+            extra_hosts.add(socket.gethostname().lower())
+            extra_hosts.add(socket.getfqdn().lower())
+        except OSError:
+            pass
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "vcfa"
+        timeout = 30  # drop a connection that never finishes sending its request/headers
 
         def log_message(self, *a):
             pass
@@ -342,11 +400,21 @@ def make_server(state, token, port=0):
             self.wfile.write(data)
 
         def _authed(self, query):
-            host = self.headers.get("Host", "").rsplit(":", 1)[0].strip("[]")
-            if host not in ("127.0.0.1", "localhost"):
+            h = self.headers.get("Host", "").rsplit(":", 1)[0].strip("[]")
+            ok = h in ("127.0.0.1", "localhost") or h.lower() in extra_hosts
+            if not ok and host != "127.0.0.1":
+                try:
+                    ipaddress.ip_address(h)  # an IP literal can't be a rebound hostname
+                    ok = True
+                except ValueError:
+                    pass
+            if not ok:
                 return False
             given = self.headers.get("X-VCFA-Token") or (query.get("t") or [""])[0]
-            return secrets.compare_digest(given, token)
+            # compare_digest raises TypeError on a non-ASCII str (even unauthenticated,
+            # since this runs before any try/except) - compare as bytes instead, which
+            # accepts anything a client can actually send.
+            return secrets.compare_digest(given.encode("utf-8", "surrogateescape"), token.encode())
 
         def do_GET(self):
             u = urlparse(self.path)
@@ -371,7 +439,13 @@ def make_server(state, token, port=0):
                     return self._send(200, state.view())
                 if u.path == "/api/inventory":
                     role = (q.get("role") or ["source"])[0]
-                    inv = state.side[role]["inventory"] if role in state.side else None
+                    if role == "target":
+                        # target_snapshot is also what the preview's statuses are built from (see
+                        # view()) - prefer it so the workspace's tree and its "will be created" /
+                        # "already exists" tags always describe the same capture, never two.
+                        inv = state.target_snapshot or state.side["target"]["inventory"]
+                    else:
+                        inv = state.side[role]["inventory"] if role in state.side else None
                     if not inv:
                         raise ApiError("Nothing captured yet.", 404)
                     return self._send(200, inv)
@@ -380,7 +454,11 @@ def make_server(state, token, port=0):
                     inv = state.side[role]["inventory"] if role in state.side else None
                     if not inv:
                         raise ApiError("Nothing captured yet.", 404)
-                    host = inv["vcenter"].get("host", "vcenter")
+                    # host can come from a user-typed Connect field or an untrusted loaded capture
+                    # file, so it is never safe to drop straight into a header value (CRLF would
+                    # let it inject arbitrary response headers) or a quoted filename (a literal
+                    # quote would end the string early) - allowlist what a filename actually needs.
+                    host = re.sub(r"[^A-Za-z0-9._-]", "_", str(inv["vcenter"].get("host") or ""))[:100] or "vcenter"
                     if fmt == "csv":
                         return self._send(200, to_csv(inv), "text/csv", {
                             "Content-Disposition": 'attachment; filename="%s.inventory.csv"' % host})
@@ -389,13 +467,16 @@ def make_server(state, token, port=0):
                 raise ApiError("Unknown endpoint.", 404)
             except ApiError as e:
                 self._send(e.status, {"error": str(e)})
+            except Exception as e:  # e.g. a loaded capture malformed enough to break to_csv
+                print("Unexpected error:", type(e).__name__, e, file=sys.stderr)
+                self._send(500, {"error": "Unexpected error: %s" % type(e).__name__})
 
         def do_POST(self):
             u = urlparse(self.path)
             if not self._authed(parse_qs(u.query)):
                 return self._send(403, {"error": "Forbidden"})
             try:
-                n = int(self.headers.get("Content-Length") or 0)
+                n = max(0, int(self.headers.get("Content-Length") or 0))  # never read(-1): that blocks for EOF
                 if n > 64 * 1024 * 1024:
                     raise ApiError("Request too large.", 413)
                 body = json.loads(self.rfile.read(n) or b"{}")
@@ -443,19 +524,43 @@ def make_server(state, token, port=0):
                 print("Unexpected error:", type(e).__name__, e, file=sys.stderr)
                 self._send(500, {"error": "Unexpected error: %s" % type(e).__name__})
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    return ThreadingHTTPServer((host, port), Handler)
 
 
-def serve(port=0, demo=False, open_browser=True):
+def _lan_ip():
+    """Best-effort LAN-facing IP: asking the OS which local address it would route
+    a packet from, rather than gethostbyname(gethostname()), which on Windows often
+    picks a VPN/Hyper-V adapter instead of the real LAN one. Sends no packet."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+def serve(port=0, demo=False, open_browser=True, host="127.0.0.1"):
+    if host != "127.0.0.1" and not demo:
+        raise SystemExit(
+            "Refusing to bind %s: this is plain HTTP, so the token (and any vCenter\n"
+            "password you type in) would cross the network unencrypted. Only --demo\n"
+            "is allowed on a non-loopback --host." % host)
     state, token = AppState(), secrets.token_urlsafe(24)
     if demo:
         state.start_demo()
-    httpd = make_server(state, token, port)
-    url = "http://127.0.0.1:%d/?t=%s" % (httpd.server_address[1], token)
+    httpd = make_server(state, token, port, host)
+    display_host = _lan_ip() if host == "0.0.0.0" else host
+    url = "http://%s:%d/?t=%s" % (display_host, httpd.server_address[1], token)
     print("vcfa-folder-replication %s" % __version__)
+    if host != "127.0.0.1":
+        print("Reachable from your network at %s - plain HTTP, so only share this link\n"
+              "over a network you trust (anyone with it can see this inventory).\n" % url)
     print("Open this link in your browser (Ctrl+C here to quit):\n\n    %s\n" % url)
     if open_browser:
-        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+        local_url = "http://127.0.0.1:%d/?t=%s" % (httpd.server_address[1], token)
+        threading.Timer(0.5, lambda: webbrowser.open(local_url)).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

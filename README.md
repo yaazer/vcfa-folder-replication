@@ -37,13 +37,15 @@ Then run `vcfa-folders` (or use the Windows shortcut). It opens the GUI in your 
 
 ## How it works
 
-1. **Connect** to the source and target vCenters (or load a previously saved capture file as the source).
-2. **Capture** (read-only): every datacenter's VM folders and VMs. Export as `.json` (re-loadable) or `.csv` (Excel) - this doubles as an inventory report.
-3. **Select**: check exactly which folder trees to replicate. Checking a folder includes everything inside it; its
-   parent folders are pulled in automatically (they have to exist for the folder to be created at all) but are
-   never added to the plan beyond what's needed. **Nothing is selected by default** - a datacenter you don't touch
-   here plays no part in the run at all, no matter what's on its target.
-4. **Review the plan** (read-only): the target is re-read and each selected folder is labelled:
+1. **Workspace**: connect the source and target vCenters (or load a previously saved capture file as the
+   source) side by side, capture the source (read-only: every datacenter's VM folders and VMs; export as
+   `.json`, re-loadable, or `.csv` for Excel - this doubles as an inventory report), then drag folders from
+   the source pane onto their matching datacenter in the target pane to choose what to replicate. Dragging a
+   folder includes everything inside it; its parent folders are pulled in automatically (they have to exist
+   for the folder to be created at all) but are never added beyond what's needed. A `+`/`✕` button on each
+   row does the same thing without dragging. **Nothing is selected by default** - a datacenter you don't
+   touch here plays no part in the run at all, no matter what's on its target.
+2. **Review the plan** (read-only): the target is re-read and each selected folder is labelled:
 
    | Label | Meaning | What happens |
    |---|---|---|
@@ -54,7 +56,7 @@ Then run `vcfa-folders` (or use the Windows shortcut). It opens the GUI in your 
    | `x` datacenter missing | a *selected* datacenter is not on the target | reported; **datacenters are never created** |
    | `.` only on target | in scope but outside your selection | left completely alone |
 
-5. **Replicate**: a dry run shows exactly what would happen, then you type `REPLICATE` to run it. Afterwards the plan re-checks the target (against your current selection, re-read fresh - a real run never acts on a stale plan) so you can see everything now reads "exists".
+3. **Replicate**: a dry run shows exactly what would happen, then you type `REPLICATE` to run it. Afterwards the plan re-checks the target (against your current selection, re-read fresh - a real run never acts on a stale plan) so you can see everything now reads "exists".
 
 ## Safety design
 
@@ -69,7 +71,8 @@ Then run `vcfa-folders` (or use the Windows shortcut). It opens the GUI in your 
 - Every run writes an **audit log** (`~/.vcfa-folder-replication/logs`, or `%USERPROFILE%\.vcfa-folder-replication\logs` on Windows).
 - **Undo** removes only the folders that run created, and only if they are still empty.
 - Re-running is safe (idempotent): already-existing folders are simply skipped.
-- The GUI server listens on **127.0.0.1 only**, requires a random per-run key, and checks the Host header. Passwords stay in memory and are never logged or saved. TLS certificates are verified unless you tick *Accept self-signed certificate*.
+- The GUI server listens on **127.0.0.1 only by default**, requires a random per-run key, and checks the Host header. Passwords stay in memory and are never logged or saved. TLS certificates are verified unless you tick *Accept self-signed certificate*.
+- `gui --demo --host 0.0.0.0` lets other machines on your network view the **demo** over plain HTTP (not allowed outside `--demo`, since the token - and, outside demo mode, your vCenter password - would otherwise cross the network unencrypted). The app prints the LAN URL to share; anyone with that link can see the inventory, so only use it on a network you trust.
 
 ### Recommended accounts
 

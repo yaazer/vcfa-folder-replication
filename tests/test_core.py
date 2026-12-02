@@ -2,7 +2,7 @@ import pytest
 
 from vcfa_folder_replication import executor
 from vcfa_folder_replication.backends import BackendError, DemoBackend
-from vcfa_folder_replication.model import InventoryError, summarize, to_csv, validate_inventory
+from vcfa_folder_replication.model import InventoryError, _csv_safe, summarize, to_csv, validate_inventory
 from vcfa_folder_replication.planner import SelectionError, build_plan, expand_roots
 
 
@@ -130,3 +130,50 @@ def test_validate_and_csv():
         validate_inventory({"schema": 99})
     with pytest.raises(InventoryError):
         validate_inventory({"schema": 1, "vcenter": {}, "datacenters": [{"name": "a", "folders": [["ok", ""]]}]})
+
+
+def test_validate_inventory_requires_captured_at():
+    with pytest.raises(InventoryError):
+        validate_inventory({"schema": 1, "vcenter": {}, "datacenters": []})
+
+
+def test_validate_inventory_requires_a_vm_name():
+    with pytest.raises(InventoryError):
+        validate_inventory({"schema": 1, "vcenter": {}, "datacenters": [
+            {"name": "a", "folders": [], "vms": [{"path": []}]}]})
+    with pytest.raises(InventoryError):
+        validate_inventory({"schema": 1, "vcenter": {}, "datacenters": [
+            {"name": "a", "folders": [], "vms": [{"path": [], "name": ""}]}]})
+
+
+def test_csv_safe_neutralises_leading_formula_characters():
+    # a folder/VM/datacenter name an attacker controls in vCenter could start a formula
+    # that Excel/Sheets executes on open - these must come back prefixed so they read as text
+    for bad in ("=1+1", "+1", "-1", "@SUM(A1)", "\t=x", "\rcmd"):
+        assert _csv_safe(bad) == "'" + bad
+    assert _csv_safe("Production") == "Production"  # ordinary names must round-trip untouched
+
+
+def test_to_csv_neutralises_a_malicious_folder_name():
+    s, _ = pair()
+    inv = s.capture()
+    malicious = "=cmd|'/C calc'!A0"
+    inv["datacenters"][0]["folders"].append([malicious])
+    out = to_csv(inv)
+    assert ("'" + malicious) in out
+    assert (",folder," + malicious) not in out  # never appears unescaped
+
+
+def test_rollback_refuses_a_target_that_is_not_the_one_the_log_was_made_on():
+    s, t = pair()
+    run = executor.execute(build_plan(s.capture(), t.capture()), t, dry_run=False)
+    assert run["ok"] and run["counts"]["created"] > 0
+    # under "Production", whose parent already exists on a fresh target backend by default
+    created_path = next(e["path"] for e in run["entries"] if e["result"] == "created" and e["path"][:-1] == ["Production"])
+    other = DemoBackend("target", delay=0)
+    other._host = "a-totally-different-vcenter.local"
+    with other.writes_enabled():  # same path happens to exist on this other vCenter too
+        other.create_folder("DC-East", created_path[:-1], created_path[-1])
+    with pytest.raises(BackendError):
+        executor.rollback(run, other)
+    assert tuple(created_path) in other.dcs["DC-East"]["folders"]  # untouched

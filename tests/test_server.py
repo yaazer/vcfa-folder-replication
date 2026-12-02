@@ -41,6 +41,94 @@ def test_auth_required(srv):
     assert call(srv, "/api/state")[0] == 200
 
 
+def test_demo_cannot_be_disabled_once_bound_non_loopback(tmp_path, monkeypatch):
+    monkeypatch.setenv("VCFA_HOME", str(tmp_path))
+    state = AppState()
+    httpd = make_server(state, TOKEN, host="0.0.0.0")  # make_server() itself sets demo_locked
+    state.start_demo()
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        base = "http://127.0.0.1:%d" % httpd.server_address[1]
+        code, body = call(base, "/api/demo", {"enable": False})
+        assert code == 403
+        assert call(base, "/api/state")[1]["demo"] is True
+        assert call(base, "/api/state")[1]["demo_locked"] is True
+    finally:
+        httpd.shutdown()
+
+
+def test_target_operations_refuse_while_a_job_is_running():
+    state = AppState()
+    state.start_demo()
+    state.job = {"kind": "apply", "state": "running", "done": 0, "total": 1, "log": [], "result": None}
+    with pytest.raises(ApiError):
+        state.disconnect("target")
+    with pytest.raises(ApiError):
+        state.stop_demo()
+    with pytest.raises(ApiError):
+        state.start_demo()
+
+
+def test_disconnecting_the_target_clears_undo_history():
+    # both demo targets share one hostname, so this is the only thing stopping Undo from
+    # running against a target you just reconnected to in the GUI's own demo flow
+    state = AppState()
+    state.start_demo()
+    state.last_run = {"dry_run": False, "counts": {"created": 1}, "entries": []}
+    assert state.view()["can_undo"] is True
+    state.disconnect("target")
+    assert state.view()["can_undo"] is False
+
+
+def test_connect_rejects_control_characters_before_touching_the_network():
+    state = AppState()  # not in demo mode
+    with pytest.raises(ApiError):
+        state.connect("source", {"host": "evil\r\nSet-Cookie: a=1", "user": "me", "password": "x"})
+    with pytest.raises(ApiError):
+        state.connect("source", {"host": "vcenter.local", "user": "me\r\nX-Bad: 1", "password": "x"})
+
+
+def test_export_filename_is_sanitized_even_from_a_loaded_capture_file(srv):
+    assert call(srv, "/api/demo", {"enable": False})[0] == 200
+    inv = {"schema": 1, "captured_at": "2026-01-01T00:00:00+00:00",
+           "vcenter": {"host": "evil\r\nSet-Cookie: a=1\r\nX-Injected: yes", "version": "1",
+                       "build": "1", "full_name": "x"},
+           "datacenters": [{"name": "DC1", "folders": [], "vms": []}]}
+    assert call(srv, "/api/load-capture", {"inventory": inv})[0] == 200
+    req = urllib.request.Request(srv + "/api/export?role=source&format=csv&t=" + TOKEN)
+    with urllib.request.urlopen(req) as r:
+        cd = r.headers.get("Content-Disposition")
+        assert "\r" not in cd and "\n" not in cd
+        assert r.headers.get("Set-Cookie") is None
+        assert r.headers.get("X-Injected") is None
+
+
+def test_non_ascii_token_is_rejected_not_a_crash(srv):
+    # secrets.compare_digest raises TypeError on a non-ASCII str; _authed must not let that
+    # become an unhandled exception for an unauthenticated request
+    code, _ = call(srv, "/api/state", token="téken")
+    assert code == 403
+
+
+def test_lan_bind_accepts_ip_literal_host_but_still_blocks_a_rebound_hostname(tmp_path, monkeypatch):
+    monkeypatch.setenv("VCFA_HOME", str(tmp_path))
+    state = AppState()
+    httpd = make_server(state, TOKEN, host="0.0.0.0")
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        port = httpd.server_address[1]
+        base = "http://127.0.0.1:%d" % port
+        # a legitimate LAN client's Host header is an IP literal (its own view of our
+        # address) - that must still work once bound non-loopback
+        assert call(base, "/api/state", host="192.168.1.50:%d" % port)[0] == 200
+        # localhost must still work too
+        assert call(base, "/api/state", host="localhost:%d" % port)[0] == 200
+        # DNS rebinding needs an attacker-controlled *hostname* - that must still be blocked
+        assert call(base, "/api/state", host="evil.example.com:%d" % port)[0] == 403
+    finally:
+        httpd.shutdown()
+
+
 def test_index_needs_token(srv):
     with pytest.raises(urllib.error.HTTPError) as e:
         urllib.request.urlopen(srv + "/")
@@ -149,6 +237,42 @@ def test_preview_is_separate_from_the_real_plan(srv):
     # never from the cached preview snapshot
     plan = call(srv, "/api/plan", {})[1]["plan"]
     assert plan["summary"]["create"] == 2
+
+
+def test_target_inventory_prefers_the_snapshot_so_the_workspace_never_contradicts_itself(srv):
+    call(srv, "/api/demo", {})
+    call(srv, "/api/capture", {"role": "source"})
+    # before a snapshot (or a plan/job that would populate one), there is nothing to show yet
+    assert call(srv, "/api/inventory?role=target")[0] == 404
+    call(srv, "/api/snapshot-target", {})
+    code, inv = call(srv, "/api/inventory?role=target")
+    assert code == 200 and any(d["name"] == "DC-East" for d in inv["datacenters"])
+    # building a plan alone must NOT change what the workspace's tree shows - the preview's
+    # statuses are built from target_snapshot (see view()), so the tree has to stay pinned to
+    # that same capture, never quietly swap to a fresher one make_plan() happened to take
+    call(srv, "/api/select", {"selection": {"DC-East": [["Production"]]}})
+    call(srv, "/api/plan", {})
+    code, inv2 = call(srv, "/api/inventory?role=target")
+    assert code == 200 and inv2 == inv
+
+
+def test_target_inventory_catches_up_after_a_real_run(srv):
+    call(srv, "/api/demo", {})
+    call(srv, "/api/capture", {"role": "source"})
+    call(srv, "/api/snapshot-target", {})
+    call(srv, "/api/select", {"selection": {"DC-East": [["Production", "Database", "Oracle"]]}})
+    call(srv, "/api/plan", {})
+    code, body = call(srv, "/api/apply", {"dry_run": False, "confirm": "REPLICATE"})
+    assert code == 200
+    for _ in range(50):
+        if call(srv, "/api/state")[1]["job"]["state"] != "running":
+            break
+        time.sleep(0.05)
+    # the folders the run just created must show up as "already there" in the workspace's own
+    # tree too, not still look pending - the tree and the preview must describe one capture
+    code, inv = call(srv, "/api/inventory?role=target")
+    dc = next(d for d in inv["datacenters"] if d["name"] == "DC-East")
+    assert ["Production", "Database", "Oracle"] in dc["folders"]
 
 
 def test_full_demo_flow_and_undo(srv):
