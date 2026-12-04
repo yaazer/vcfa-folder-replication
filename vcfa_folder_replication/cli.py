@@ -66,10 +66,30 @@ def resolve_dest_parent(a, selection, source):
     return out
 
 
+def resolve_dest_dc(a, source):
+    """--dest-dc SOURCE:TARGET sends a source datacenter's folders into another target
+    datacenter. Returns the {source_dc: target_dc} mapping build_plan expects, or None."""
+    known = [d["name"] for d in source["datacenters"]]
+    out = {}
+    for v in a.dest_dc:
+        src, sep, tgt = (x.strip() for x in v.partition(":"))
+        if not sep or not src or not tgt:
+            raise SystemExit("error: --dest-dc must be SOURCE_DATACENTER:TARGET_DATACENTER.")
+        if src not in known:
+            raise SystemExit("error: --dest-dc: unknown source datacenter '%s' (known: %s)." % (src, ", ".join(known)))
+        if out.get(src, tgt) != tgt:
+            raise SystemExit("error: --dest-dc: '%s' was given two destinations." % src)
+        out[src] = tgt
+    return out or None
+
+
 def add_selection(p):
     p.add_argument("--only", action="append", default=[], metavar="DATACENTER:path",
                    help="replicate only this folder and its subtree (repeatable)")
     p.add_argument("--all", action="store_true", help="replicate the entire source tree (no selection)")
+    p.add_argument("--dest-dc", action="append", default=[], metavar="SOURCE:TARGET",
+                   help="create source datacenter SOURCE's folders in target datacenter TARGET "
+                        "(default: same name; repeatable)")
     p.add_argument("--dest-parent", action="append", default=[], metavar="[DATACENTER:]path",
                    help="nest everything replicated under this folder path on the target, e.g. "
                         "Production/Web lands at <path>/Production/Web. Created if missing. "
@@ -127,6 +147,8 @@ def print_plan(plan):
         print("Nothing selected - pass --all or one or more --only DATACENTER:path.")
         return
     for d in plan["datacenters"]:
+        if d["sources"] != [d["name"]]:
+            print("Source datacenter %s -> target datacenter %s" % (", ".join(d["sources"]), d["name"]))
         if d["status"] == "missing_dc":
             print("[x] Datacenter %s: %s" % (d["name"], d["reason"]))
     for a in plan["actions"]:
@@ -135,8 +157,8 @@ def print_plan(plan):
             line += "   (required parent - not one you picked, but needed to create it)"
         elif a.get("origin") == "dest_parent":
             line += "   (destination parent you asked to nest under)"
-        elif a.get("source_path") is not None and a["source_path"] != a["path"]:
-            line += "   (from %s)" % path_str(a["source_path"])
+        elif a.get("source_path") is not None and (a["source_path"] != a["path"] or a["source_dc"] != a["dc"]):
+            line += "   (from %s/%s)" % (a["source_dc"], path_str(a["source_path"]))
         print(line + ("   <- " + a["reason"] if a["reason"] else ""))
     for e in plan["extras"]:
         print("[ ] (only on target, left alone) %s/%s" % (e["dc"], path_str(e["path"])))
@@ -167,7 +189,8 @@ def cmd_plan(a):
     try:
         src = source_inventory(a)
         print_plan(build_plan(src, tgt.capture(), selection=selection,
-                              dest_parent=resolve_dest_parent(a, selection, src)))
+                              dest_parent=resolve_dest_parent(a, selection, src),
+                              dest_dc=resolve_dest_dc(a, src)))
     finally:
         tgt.close()
 
@@ -178,7 +201,8 @@ def cmd_apply(a):
     tgt = target_backend(a)
     try:
         plan = build_plan(src, tgt.capture(), selection=selection,
-                          dest_parent=resolve_dest_parent(a, selection, src))
+                          dest_parent=resolve_dest_parent(a, selection, src),
+                          dest_dc=resolve_dest_dc(a, src))
         print_plan(plan)
         n = plan["summary"]["create"]
         if not n:

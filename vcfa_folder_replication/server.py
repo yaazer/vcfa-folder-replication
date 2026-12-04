@@ -106,6 +106,7 @@ class AppState:
         self.selection_pruned = 0  # empty/absent dc = not part of this run. Nothing picked -> empty plan.
         self.dest_parent = {}      # {dc_name: [segment, ...]} - nest that dc's replicated folders under this
         # target folder path. Absent/empty = replicate 1:1 (the original behaviour).
+        self.dest_dc = {}          # {source_dc: target_dc}; absent = the target datacenter of the same name
         self.target_snapshot = None  # a target capture cached for the Select step's live preview only -
         # never read by make_plan()/start_job(), which always re-capture the target fresh before a real run.
 
@@ -129,7 +130,7 @@ class AppState:
         if self.target_snapshot is not None and self.side["source"]["inventory"]:
             try:  # a view purely for Select's "what would land on the target" panel - never self.plan
                 preview = build_plan(self.side["source"]["inventory"], self.target_snapshot, selection=self.selection,
-                                     dest_parent=self.dest_parent)
+                                     dest_parent=self.dest_parent, dest_dc=self.dest_dc)
             except SelectionError:
                 preview = None  # a capture/selection race between requests; the next refresh recovers
         return {"version": __version__, "demo": self.demo, "demo_locked": self.demo_locked,
@@ -138,6 +139,7 @@ class AppState:
                 "has_target_snapshot": self.target_snapshot is not None,
                 "selection": self.selection, "selection_total": sum(len(v) for v in self.selection.values()),
                 "selection_pruned": self.selection_pruned, "dest_parent": self.dest_parent,
+                "dest_dc": self.dest_dc,
                 "job": None if not j else {k: j[k] for k in ("kind", "state", "done", "total", "log", "result")},
                 "can_undo": bool(self.last_run and not self.last_run.get("dry_run") and not self.last_run.get("undone")
                                  and self.last_run.get("counts", {}).get("created"))}
@@ -160,7 +162,7 @@ class AppState:
         self.plan = None
         if role == "source":
             self.selection, self.selection_pruned = {}, 0  # a new source backend invalidates any prior selection
-            self.dest_parent = {}
+            self.dest_parent, self.dest_dc = {}, {}
         else:
             self.target_snapshot = None  # a new target backend invalidates the cached preview snapshot
             self.last_run = None  # and any cached "what Undo would remove" - it described the OLD target
@@ -178,6 +180,7 @@ class AppState:
         self.selection, self.selection_pruned = cleaned, dropped
         # a parent for a datacenter that is gone from this capture would make every plan raise
         self.dest_parent = {dc: p for dc, p in self.dest_parent.items() if dc in valid}
+        self.dest_dc = {dc: t for dc, t in self.dest_dc.items() if dc in valid}
 
     def start_demo(self):
         with self.lock:
@@ -282,8 +285,9 @@ class AppState:
                     cleaned[dc] = out
             self.selection, self.selection_pruned, self.plan = cleaned, 0, None
 
-    def set_dest_parent(self, dest_parent):
-        """Replace the per-datacenter destination parent. Comes from the browser, so shape
+    def set_dest_parent(self, dest_parent, dest_dc=None):
+        """Replace the per-datacenter destination parent and, if given, the destination
+        datacenter map ({source_dc: target_dc}) - together, so they never disagree. Comes from the browser, so shape
         and content are checked here; the folder names themselves are re-checked by the
         planner (length, blank, case conflict) like any other folder."""
         with self.lock:
@@ -310,7 +314,19 @@ class AppState:
                     if re.search(r"[\x00-\x1f\x7f/\\]", seg):
                         raise ApiError("Destination parent folder names cannot contain slashes or control characters.")
                 cleaned[dc] = path
-            self.dest_parent, self.plan = cleaned, None
+            dcs = self.dest_dc
+            if dest_dc is not None:
+                if not isinstance(dest_dc, dict):
+                    raise ApiError("Malformed destination datacenter.")
+                dcs = {}
+                for dc, target in dest_dc.items():
+                    if dc not in known:
+                        raise ApiError("Unknown datacenter: %s" % dc)
+                    if not isinstance(target, str) or re.search(r"[\x00-\x1f\x7f]", target):
+                        raise ApiError("Malformed destination datacenter.")
+                    if target and target != dc:
+                        dcs[dc] = target
+            self.dest_parent, self.dest_dc, self.plan = cleaned, dcs, None
 
     def snapshot_target(self):
         """Capture the target once for Select's live preview. Called when Select is first
@@ -344,7 +360,7 @@ class AppState:
             # Always re-read self.selection here (never take a plan/selection the caller
             # computed earlier) so a real apply can never run against a stale selection.
             self.plan = build_plan(src["inventory"], tgt["inventory"], selection=self.selection,
-                                   dest_parent=self.dest_parent)
+                                   dest_parent=self.dest_parent, dest_dc=self.dest_dc)
             return self.plan
 
     def start_job(self, kind, dry_run=False):
@@ -535,7 +551,7 @@ def make_server(state, token, port=0, host="127.0.0.1"):
                 elif p == "/api/select":
                     state.select(body.get("selection"))
                 elif p == "/api/dest-parent":
-                    state.set_dest_parent(body.get("dest_parent"))
+                    state.set_dest_parent(body.get("dest_parent"), body.get("dest_dc"))
                 elif p == "/api/snapshot-target":
                     state.snapshot_target()
                 elif p == "/api/prefs":

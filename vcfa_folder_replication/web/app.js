@@ -116,7 +116,17 @@ function checkState(dc, path) {
   for (const s of sel) if (s.startsWith(p + '/')) return 'mid';
   return 'off';
 }
-function selectNode(dc, path, startRect) {
+/* Where a source datacenter's folders land: a target datacenter plus an optional parent folder. */
+const destDc = dc => (S.dest_dc || {})[dc] || dc;
+const destParent = dc => (S.dest_parent || {})[dc] || [];
+function destMaps(dc, targetDc, parent) {
+  const dcs = { ...(S.dest_dc || {}) }, parents = { ...(S.dest_parent || {}) };
+  if (targetDc !== dc) dcs[dc] = targetDc; else delete dcs[dc];
+  if (parent.length) parents[dc] = parent; else delete parents[dc];
+  return { dest_dc: dcs, dest_parent: parents };
+}
+function pushDest(dc, targetDc, parent) { act('dest', () => api('/api/dest-parent', destMaps(dc, targetDc, parent))); }
+function selectNode(dc, path, startRect, dest) {
   /* Always turns a folder (and everything inside it) ON - used by drag/drop and the
      "+" button. Idempotent: dropping an already-selected folder again is a no-op.
      startRect (a DOMRect, from wherever the gesture began) triggers the "where did it
@@ -129,16 +139,18 @@ function selectNode(dc, path, startRect) {
   }
   const next = { ...S.selection };
   if (result.length) next[dc] = result; else delete next[dc];
+  const tdc = dest ? dest.dc : destDc(dc), parent = dest ? dest.parent : destParent(dc);
   if (startRect) {
-    // target rows are keyed by their path ON THE TARGET, which is the source path prefixed
-    // with this datacenter's destination parent (if any)
-    const tpath = ((S.dest_parent || {})[dc] || []).concat(path), tp = pstr(tpath);
-    ui.fly = { key: dc + '\u0000' + tp, fromRect: startRect, name: path.length ? path[path.length - 1] : dc, t: Date.now() };
+    // target rows are keyed by their datacenter and path ON THE TARGET
+    const tpath = parent.concat(path), tp = pstr(tpath);
+    ui.fly = { key: tdc + '\u0000' + tp, fromRect: startRect, name: path.length ? path[path.length - 1] : dc, t: Date.now() };
     // the landing row must actually be visible once the target re-renders, so force every
     // ancestor folder open there (the node's own default-open threshold is enough for itself)
-    for (let i = 1; i < tpath.length; i++) ui.open['wtgt:' + dc + '\u0000' + pstr(tpath.slice(0, i))] = true;
+    for (let i = 1; i < tpath.length; i++) ui.open['wtgt:' + tdc + '\u0000' + pstr(tpath.slice(0, i))] = true;
   }
-  pushSelection(next);
+  if (!dest || (tdc === destDc(dc) && pstr(parent) === pstr(destParent(dc)))) return pushSelection(next);
+  if (sel.size) toast('Everything selected from ' + dc + ' now lands in ' + [tdc, ...parent].join(' / ') + '.', true);
+  act('sel', async () => { await api('/api/dest-parent', destMaps(dc, tdc, parent)); return api('/api/select', { selection: next }); });
 }
 function deselectNode(dc, path) {
   const p = pstr(path), folders = dcFolders(dc), sel = dcSelSet(dc);
@@ -151,14 +163,6 @@ function setAll(dc, on) {
   const next = { ...S.selection };
   if (on) next[dc] = dcFolders(dc).map(f => f.slice()); else delete next[dc];
   pushSelection(next);
-}
-function pushDestParent(dc, text) {
-  /* "Migrated/SiteA" -> ["Migrated","SiteA"]; blank clears it (back to a 1:1 copy). The server
-     re-validates everything, so this only has to split the text. */
-  const next = { ...(S.dest_parent || {}) };
-  const segs = text.split('/').map(x => x.trim()).filter(Boolean);
-  if (segs.length) next[dc] = segs; else delete next[dc];
-  act('dest', () => api('/api/dest-parent', { dest_parent: next }));
 }
 function pushSelection(next) { act('sel', () => api('/api/select', { selection: next })); }
 function selCounts(dc) {
@@ -192,7 +196,7 @@ function moveRow(a, opts) {
     crumbsEl(a.path),
     a.origin === 'ancestor' ? el('span', { class: 'tag', title: 'Pulled in automatically - it must exist before ' + pstr(a.path) + ' can be created' }, 'needed parent') : null,
     a.origin === 'dest_parent' ? el('span', { class: 'tag info', title: 'The destination parent folder you chose to nest everything under' }, 'destination parent') : null,
-    a.source_path && pstr(a.source_path) !== pstr(a.path) ? el('span', { class: 'muted', style: 'flex:none;font-size:11px', title: 'Where this folder comes from on the source' }, 'from ' + pstr(a.source_path)) : null,
+    a.source_path && (pstr(a.source_path) !== pstr(a.path) || a.source_dc !== a.dc) ? el('span', { class: 'muted', style: 'flex:none;font-size:11px', title: 'Where this folder comes from on the source' }, 'from ' + a.source_dc + ' / ' + pstr(a.source_path)) : null,
     el('span', { class: 'grow' }),
     tagEl(a.status),
     opts.onRemove ? el('button', { class: 'w-remove', title: 'Remove from selection', onclick: opts.onRemove }, '✕') : null,
@@ -222,7 +226,7 @@ function moveList(plan, opts) {
     const all = plan.actions.filter(a => a.dc === dc.name);
     const shown = opts.filter ? all.filter(a => opts.filter(a.status)) : all;
     const group = el('div', { class: 'mv-group' },
-      el('div', { class: 'mv-dc-head' }, el('span', {}, '🏢 ' + dc.name),
+      el('div', { class: 'mv-dc-head' }, el('span', {}, '🏢 ' + dc.name + (dc.sources.join() === dc.name ? '' : ' (from ' + dc.sources.join(', ') + ')')),
         dc.status === 'missing_dc' ? tagEl('missing_dc') : el('span', { class: 'muted' }, dcSummary(dcCounts(all)))));
     if (dc.status === 'missing_dc') group.append(el('p', { class: 'note warn' }, dc.reason));
     else if (!shown.length) group.append(el('p', { class: 'muted', style: 'padding:4px 8px;font-size:12px' }, 'Nothing matches the current filter.'));
@@ -237,7 +241,7 @@ function moveList(plan, opts) {
   }
   return box;
 }
-function dcMapFrom(pl) { return pl ? pl.datacenters.map((d) => [d.name, d.status === 'ok']) : null; }
+function dcMapFrom(pl) { return pl ? pl.datacenters.map((d) => [d.sources.join() === d.name ? d.name : d.sources.join(', ') + ' → ' + d.name, d.status === 'ok']) : null; }
 function routeBanner(opts) {
   opts = opts || {};
   const src = S.source, tgt = S.target;
@@ -359,9 +363,9 @@ function captureBar() {
   return wrap;
 }
 
-/* -- drag and drop: the drop target is always a whole datacenter group (same-named
-   datacenter on the target), never an arbitrary folder - the tool never relocates or
-   renames a folder, so "where it lands" is never actually a choice. */
+/* -- drag and drop: drop on any target datacenter to land there, or on one of its existing
+   folders to nest under it. The destination applies to everything selected from that source
+   datacenter. */
 function startDrag(e, dc, path) {
   ui.drag = { dc, path, rect: e.currentTarget.getBoundingClientRect() };
   try { e.dataTransfer.setData('text/plain', dc + '::' + pstr(path)); } catch (_) { /* ignore */ }
@@ -376,26 +380,50 @@ function endDrag() {
   const arrow = document.getElementById('route-arrow'); if (arrow) arrow.classList.remove('active');
   const hint = document.getElementById('drag-hint'); if (hint) hint.hidden = true;
 }
-function updateDragHint(dcName, path, ok) {
+function updateDragHint(targetDc, parent, path) {
   const hint = document.getElementById('drag-hint'); if (!hint) return;
   hint.hidden = false;
-  hint.className = 'drag-hint' + (ok ? '' : ' bad');
-  hint.textContent = ok ? ('→ ' + dcName + ' / ' + (path.length ? pstr(path) : '(datacenter root)'))
-                        : ('✕ only accepts folders from ' + dcName);
+  hint.className = 'drag-hint';
+  hint.textContent = '→ ' + [targetDc, ...parent, ...path].join(' / ');
 }
-function wireDropZone(group, dcName) {
-  group.addEventListener('dragenter', e => {
+/* parent === null means the datacenter itself: keeps the current parent folder if the
+   datacenter is unchanged. */
+function wireDropZone(node, targetDc, parent) {
+  const into = () => parent || (destDc(ui.drag.dc) === targetDc ? destParent(ui.drag.dc) : []);
+  const mark = on => node.classList.toggle('drop-ok', on);
+  const over = e => {
     if (!ui.drag) return;
-    if (ui.drag.dc === dcName) { e.preventDefault(); group.classList.add('drop-ok'); updateDragHint(dcName, ui.drag.path, true); }
-    else { group.classList.add('drop-bad'); updateDragHint(dcName, ui.drag.path, false); }
+    e.preventDefault(); e.stopPropagation(); mark(true); updateDragHint(targetDc, into(), ui.drag.path);
+  };
+  node.addEventListener('dragenter', over);
+  node.addEventListener('dragover', over);
+  node.addEventListener('dragleave', e => { if (!node.contains(e.relatedTarget)) mark(false); });
+  node.addEventListener('drop', e => {
+    if (!ui.drag) return;
+    e.preventDefault(); e.stopPropagation(); mark(false);
+    selectNode(ui.drag.dc, ui.drag.path, ui.drag.rect, { dc: targetDc, parent: into() });
   });
-  group.addEventListener('dragover', e => { if (ui.drag && ui.drag.dc === dcName) e.preventDefault(); });
-  group.addEventListener('dragleave', e => { if (!group.contains(e.relatedTarget)) group.classList.remove('drop-ok', 'drop-bad'); });
-  group.addEventListener('drop', e => {
-    e.preventDefault();
-    group.classList.remove('drop-ok', 'drop-bad');
-    if (ui.drag && ui.drag.dc === dcName) selectNode(ui.drag.dc, ui.drag.path, ui.drag.rect);
+}
+
+/* The explicit "lands in" picker: one row per source datacenter. */
+function destinationPanel() {
+  const names = tgtInv.datacenters.map(d => d.name);
+  const box = el('div', { class: 'wcapture' }, el('b', { style: 'font-size:12px' }, 'Where folders land'));
+  invCache.datacenters.forEach((dc, i) => {
+    const cur = destDc(dc.name), tdc = tgtInv.datacenters.find(d => d.name === cur), listId = 'dest-folders-' + i;
+    const options = tdc ? names : [cur, ...names];
+    const picker = el('select', { class: 'input', style: 'flex:1;min-width:0', 'aria-label': 'Target datacenter for ' + dc.name, disabled: !!ui.busy,
+      onchange: e => pushDest(dc.name, e.target.value, e.target.value === cur ? destParent(dc.name) : []) },
+      options.map(n => el('option', { value: n, selected: n === cur }, names.includes(n) ? n : n + ' (not on target)')));
+    box.append(el('div', { class: 'row', style: 'gap:6px;margin-top:6px' },
+      el('span', { class: 'muted', style: 'font-size:11.5px;flex:none' }, dc.name + ' →'), picker,
+      el('input', { type: 'text', class: 'input', style: 'flex:1;min-width:0', list: listId, placeholder: 'parent folder (optional)',
+        'aria-label': 'Parent folder for ' + dc.name, title: 'Pick an existing folder or type a new path, e.g. Migrated/SiteA (created if missing). Blank = datacenter root.',
+        value: destParent(dc.name).join('/'), disabled: !!ui.busy,
+        onchange: e => pushDest(dc.name, cur, e.target.value.split('/').map(x => x.trim()).filter(Boolean)) }),
+      el('datalist', { id: listId }, (tdc ? tdc.folders.map(pstr).sort() : []).map(p => el('option', { value: p })))));
   });
+  return box;
 }
 
 function sourceDcGroup(dc, q) {
@@ -458,26 +486,23 @@ function targetDcGroup(name, tgtDc, previewDc, q) {
   const exists = !!tgtDc;
   const dcOk = exists && previewDc && previewDc.status === 'ok';
   const actionsByPath = new Map((dcOk ? S.preview.actions.filter(a => a.dc === name) : []).map(a => [pstr(a.path), a]));
-  const selectionSet = new Set((S.selection[name] || []).map(pstr));
-  const selectedCount = (S.selection[name] || []).length;
+  const sources = Object.keys(S.selection).filter(dc => destDc(dc) === name);
+  // staged rows for a datacenter that is not on the target: target path -> [source dc, source path]
+  const pending = new Map();
+  if (!exists) sources.forEach(dc => S.selection[dc].forEach(p => pending.set(pstr(destParent(dc).concat(p)), [dc, p])));
+  const selectedCount = sources.reduce((n, dc) => n + S.selection[dc].length, 0);
   group.append(el('div', { class: 'w-dchead' },
     iconEl('dc', ICON_DC),
     el('span', { class: 'dcname' }, name),
     exists ? null : el('span', { class: 'tag bad' }, 'not on target'),
     el('span', { class: 'grow' }),
-    selectedCount ? el('span', { class: 'muted', style: 'font-size:11px' }, plural(selectedCount, 'folder') + ' selected') : null));
-  wireDropZone(group, name);
-  if (exists && selectedCount) group.append(el('div', { class: 'row', style: 'padding:2px 7px 6px;gap:6px' },
-    el('span', { class: 'muted', style: 'font-size:11.5px;flex:none' }, 'Nest under'),
-    el('input', { type: 'text', class: 'input', placeholder: 'optional target folder, e.g. Migrated/SiteA',
-      'aria-label': 'Destination parent folder in ' + name, title: 'Everything selected in this datacenter is created inside this folder path on the target (created if missing). Leave blank to copy 1:1.',
-      value: ((S.dest_parent || {})[name] || []).join('/'), disabled: !!ui.busy,
-      onchange: e => pushDestParent(name, e.target.value) })));
-  if (!exists) group.append(el('p', { class: 'muted', style: 'padding:6px 7px;font-size:12px' },
-    'This datacenter does not exist on the target. It is never created automatically - you can still drop folders here to stage them for once it does.'));
+    selectedCount ? el('span', { class: 'muted', style: 'font-size:11px' }, plural(selectedCount, 'folder') + ' selected from ' + sources.join(', ')) : null));
+  if (exists) wireDropZone(group, name, null);
+  else group.append(el('p', { class: 'muted', style: 'padding:6px 7px;font-size:12px' },
+    'This datacenter does not exist on the target. It is never created automatically - pick another destination under "Where folders land".'));
 
   const tgtSet = exists ? new Set(tgtDc.folders.map(pstr)) : new Set();
-  const stagedPaths = dcOk ? [...actionsByPath.values()].map(a => a.path).filter(p => !tgtSet.has(pstr(p))) : (S.selection[name] || []);
+  const stagedPaths = dcOk ? [...actionsByPath.values()].map(a => a.path).filter(p => !tgtSet.has(pstr(p))) : [...pending.keys()].map(p => p.split('/'));
   const allPaths = (exists ? tgtDc.folders : []).concat(stagedPaths);
   const vmsBy = exists ? vmsByPath(tgtDc) : new Map();
   const keep = keepSet(allPaths, vmsBy, q);
@@ -496,11 +521,11 @@ function targetDcGroup(name, tgtDc, previewDc, q) {
         tagNode = tagEl(action.status);
         if (action.origin === 'ancestor') extraTag = el('span', { class: 'tag', title: 'Pulled in automatically - it must exist before the selected folder below it can be created' }, 'needed parent');
         else if (action.origin === 'dest_parent') extraTag = el('span', { class: 'tag info', title: 'The destination parent you chose - everything selected is nested under it' }, 'destination parent');
-        else if (ghost) removeBtn = el('button', { class: 'w-remove', title: 'Remove from selection', onclick: e => { e.stopPropagation(); deselectNode(name, action.source_path || k.path); } }, '✕');
-      } else if (!exists && selectionSet.has(p)) {
+        else if (ghost) removeBtn = el('button', { class: 'w-remove', title: 'Remove from selection', onclick: e => { e.stopPropagation(); deselectNode(action.source_dc, action.source_path); } }, '✕');
+      } else if (pending.has(p)) {
         ghost = true;
         tagNode = tagEl('pending');
-        removeBtn = el('button', { class: 'w-remove', title: 'Remove from selection', onclick: e => { e.stopPropagation(); deselectNode(name, k.path); } }, '✕');
+        removeBtn = el('button', { class: 'w-remove', title: 'Remove from selection', onclick: e => { e.stopPropagation(); deselectNode(...pending.get(p)); } }, '✕');
       } else if (!exists) {
         ghost = true;
         extraTag = el('span', { class: 'tag', title: 'Needed so the selected folder below it can exist' }, 'needed parent');
@@ -512,6 +537,7 @@ function targetDcGroup(name, tgtDc, previewDc, q) {
         el('span', { class: 'nm' }, k.name),
         extraTag, el('span', { class: 'grow' }), tagNode, removeBtn);
       row.dataset.key = name + '\u0000' + p;  // landing-row lookup for the fly animation - never built from folder-name text
+      if (tgtSet.has(p)) wireDropZone(row, name, k.path);
       if (action && action.reason) row.append(el('span', { class: 'why' }, action.reason));
       if (hasKids) {
         const nk = 'wtgt:' + name + '\u0000' + p;
@@ -574,11 +600,12 @@ function targetPane() {
     el('span', { class: 'grow' }),
     el('button', { class: 'btn xs', disabled: !!ui.busy, onclick: () => { tgtInv = null; act('snap', () => api('/api/snapshot-target', {})); } }, '↻ Re-read')),
     searchBox(ui.tgtQ, v => { ui.tgtQ = v; render(); }, 'tgt'));
-  pane.append(info);
+  pane.append(info, destinationPanel());
   const body = el('div', { class: 'wtree', 'data-scroll-key': 'tgt' });
   const previewByName = new Map((S.preview ? S.preview.datacenters : []).map(d => [d.name, d]));
   const tgtByName = new Map(tgtInv.datacenters.map(d => [d.name, d]));
-  invCache.datacenters.forEach(dc => body.append(targetDcGroup(dc.name, tgtByName.get(dc.name), previewByName.get(dc.name), ui.tgtQ)));
+  const missing = Object.keys(S.selection).map(destDc).filter(n => !tgtByName.has(n));
+  [...tgtByName.keys(), ...new Set(missing)].forEach(n => body.append(targetDcGroup(n, tgtByName.get(n), previewByName.get(n), ui.tgtQ)));
   pane.append(body);
   return pane;
 }
@@ -588,7 +615,7 @@ function renderWorkspace(m) {
     el('div', { class: 'card-h' }, el('h2', {}, 'Welcome to Folder Bridge')),
     el('div', { class: 'card-b' },
       el('p', {}, 'This tool reads the VM folder tree from one vCenter and recreates exactly the folders ',
-        el('b', {}, 'you choose'), ' on another — vCenter 8.0 or 9.0, in either direction. Drag a folder from the source into its matching datacenter on the target to select it. Nothing is written until you review and confirm a plan.'),
+        el('b', {}, 'you choose'), ' on another — vCenter 8.0 or 9.0, in either direction. Drag a folder from the source onto any datacenter or folder on the target to select it and choose where it lands. Nothing is written until you review and confirm a plan.'),
       el('div', { class: 'row mt' }, el('button', { class: 'btn primary', onclick: () => act('demo', () => api('/api/demo', { enable: true })) }, '▶ Try demo mode'),
         el('span', { class: 'muted' }, 'No vCenter needed — two simulated environments with a guided walkthrough.')),
       el('div', { class: 'note info mt' }, el('b', {}, 'Safety promise:'), ' this tool only ever creates empty folders you selected (and, on Undo, removes folders ',
@@ -708,7 +735,7 @@ function renderApply(m) {
 const COACH = {
   workspace: ['Welcome to demo mode', [
     'Both vCenters are <b>simulated in memory</b> — <b>vCenter 8.0</b> (source, left) and <b>vCenter 9.0</b> (target, right). No network traffic, nothing real is touched.',
-    'Capture the source (read-only — it only reads folders and VMs). Then drag a folder from the left onto its matching datacenter on the right to select it; dropping it pulls in everything inside it too. The + button on a row does the same thing without dragging.',
+    'Capture the source (read-only — it only reads folders and VMs). Then drag a folder from the left onto a datacenter or folder on the right to select it and set where it lands (or use <b>Where folders land</b>); dropping it pulls in everything inside it too. The + button on a row does the same thing without dragging.',
     'The target pane shows exactly what is already there, plus what would be newly created once you drop something. The target is only read once per "Read target"/"Re-read" click, never on every drag.'],
     'Pick at least one folder, then click <b>Review plan</b>.'],
   plan: ['Step 2: the plan (still read-only)', [

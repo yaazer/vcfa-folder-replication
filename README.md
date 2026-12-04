@@ -40,7 +40,8 @@ Then run `vcfa-folders` (or use the Windows shortcut). It opens the GUI in your 
 1. **Workspace**: connect the source and target vCenters (or load a previously saved capture file as the
    source) side by side, capture the source (read-only: every datacenter's VM folders and VMs; export as
    `.json`, re-loadable, or `.csv` for Excel - this doubles as an inventory report), then drag folders from
-   the source pane onto their matching datacenter in the target pane to choose what to replicate. Dragging a
+   the source pane onto any datacenter (or existing folder) in the target pane to choose what to replicate
+   and where it lands. Dragging a
    folder includes everything inside it; its parent folders are pulled in automatically (they have to exist
    for the folder to be created at all) but are never added beyond what's needed. A `+`/`✕` button on each
    row does the same thing without dragging. **Nothing is selected by default** - a datacenter you don't
@@ -95,21 +96,26 @@ source tree, or one or more repeatable `--only DATACENTER:path` to replicate spe
 trees (each expands to that folder plus everything inside it; parent folders are added
 automatically). A datacenter you don't mention in `--only` takes no part in the run.
 
+**Choosing the destination datacenter.** By default a datacenter lands in the target datacenter of the
+same name. `--dest-dc "DC1:DC-New"` (repeatable) sends it elsewhere. Several source datacenters may share
+one destination; their folders are merged. In the GUI, use *Where folders land* in the target pane; the
+destination applies to everything selected from that source datacenter.
+
 **Nesting under a parent folder on the target.** By default folders are copied 1:1. Add
 `--dest-parent "Migrated/SiteA"` (or `DATACENTER:path` to target one datacenter) to create
 everything inside that folder instead: `Production/Web` lands at `Migrated/SiteA/Production/Web`.
 The source tree keeps its own shape - it is prefixed, not re-rooted. The parent folders are
 created if missing (and show in the plan as *destination parent*); if one differs from an existing
 folder only by letter case it is a conflict and everything beneath it is skipped, as with any
-folder. Undo removes a parent this run created once it is empty. In the GUI, use the *Nest under*
-box on a datacenter in the target pane (it appears once you've selected folders there).
+folder. Undo removes a parent this run created once it is empty. In the GUI, pick or type the parent
+folder under *Where folders land*, or drop onto a folder in the target tree.
 
 Live source instead of a file: use `--source-host/--source-user`. Passwords are prompted for, or read from an environment variable named by `--source-password-env` / `--target-password-env`. Add `--source-insecure` / `--target-insecure` / `--insecure` for self-signed certificates. `--demo` works on `plan`, `apply` and `capture`.
 
 ## Scope and limits
 
 - Replicates **folders** (the VM and Templates folder tree of each datacenter). The VM list is captured as inventory, but VMs are **not** moved or created.
-- Datacenters must already exist on the target with the **same names** (create them first; this tool won't).
+- Destination datacenters must already exist on the target (this tool won't create them); their names need not match the source.
 - VMs inside vApps are not listed in the inventory (a note is shown). Folder permissions, tags and custom attributes are not copied.
 - Folder names are matched case-sensitively but a case-only difference is treated as a conflict, because vCenter will not allow both.
 
